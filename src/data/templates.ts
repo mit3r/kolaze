@@ -6,6 +6,54 @@ import type {
   TextItem,
 } from '../types'
 
+function getTileAspect(formatId: FormatId): number {
+  if (formatId === 'ig-story') return 9 / 16
+  if (formatId === 'ig-3-4') return 3 / 4
+  if (formatId === 'ig-4-5') return 4 / 5
+  if (formatId === 'ig-wide') return 1.91
+  return 1
+}
+
+/**
+ * Wymusza klasyczne proporcje Polaroida (5:6, czyli wysokość = 1.2 × szerokość w pikselach)
+ * na podstawie bieżącego formatu i liczby slajdów, utrzymując środek ramki w tym samym miejscu.
+ */
+export function fitSlotToPolaroidRatio(
+  slot: CollageSlot,
+  tilesX: number,
+  formatId: FormatId,
+): CollageSlot {
+  if (!slot.polaroid) return slot
+  const POLAROID_H_PER_W = 1.2
+  const worldW = tilesX * getTileAspect(formatId)
+  const cx = slot.x + slot.w / 2
+  const cy = slot.y + slot.h / 2
+
+  let w = slot.w
+  let h = w * worldW * POLAROID_H_PER_W
+
+  const maxH = 0.92
+  const maxW = 0.94
+  if (h > maxH) {
+    h = maxH
+    w = h / (worldW * POLAROID_H_PER_W)
+  }
+  if (w > maxW) {
+    w = maxW
+    h = w * worldW * POLAROID_H_PER_W
+  }
+
+  return {
+    ...slot,
+    w,
+    h,
+    x: Math.max(0.005, Math.min(1 - w - 0.005, cx - w / 2)),
+    y: Math.max(0.02, Math.min(1 - h - 0.02, cy - h / 2)),
+    lockAspect: true,
+    noGap: true,
+  }
+}
+
 const gridSlots = (cols: number, rows: number, prefix = 's'): CollageSlot[] => {
   const slots: CollageSlot[] = []
   const w = 1 / cols
@@ -85,8 +133,9 @@ function buildSlotsForTile(
     return result
   }
 
-  const isPolaroid = patternId === 'polaroid-spaced' || patternId === 'polaroid-overlap'
-  const isOverlap = patternId === 'polaroid-overlap'
+  const isPolaroid =
+    patternId === 'polaroid-spaced' || patternId === 'polaroid-overlap' || patternId === 'scrapbook'
+  const isOverlap = patternId === 'polaroid-overlap' || patternId === 'scrapbook'
 
   if (isPolaroid) {
     const { cols, rows } = pickTileGrid(count, formatId)
@@ -160,8 +209,169 @@ function buildSlotsForTile(
   return result
 }
 
+function buildScrapbookSlots(
+  tilesX: number,
+  totalSlots: number,
+  formatId: FormatId,
+  nextId: () => string,
+): CollageSlot[] {
+  const result: CollageSlot[] = []
+  const tW = 1 / tilesX
+  const seedBase = Date.now() ^ Math.floor(Math.random() * 0xffffffff)
+  let seed = seedBase >>> 0 || 1337
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 4294967296
+  }
+
+  // Dla pionowych Story polaroidy są nieco węższe proporcjonalnie do wysokości,
+  // dzięki czemu mają naturalny kształt klasycznej odbitki
+  const isTall = formatId === 'ig-story' || formatId === 'ig-3-4' || formatId === 'ig-4-5'
+  const tileAspect = getTileAspect(formatId)
+  const worldW = tilesX * tileAspect
+
+  const wMin = tilesX === 1 ? 0.44 : isTall ? 0.52 : 0.36
+  const wMax = tilesX === 1 ? 0.62 : isTall ? 0.7 : 0.5
+
+  interface PlacedBox {
+    x: number // normalized 0..1 of full canvas
+    y: number
+    w: number
+    h: number
+    cxWorld: number
+    cyWorld: number
+    rotation: number
+  }
+
+  const placed: PlacedBox[] = []
+
+  const overlapArea = (a: PlacedBox, b: PlacedBox): number => {
+    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x))
+    const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y))
+    return ix * iy
+  }
+
+  const scoreCandidate = (cand: PlacedBox): number => {
+    if (placed.length === 0) return 100
+    let minDist = Infinity
+    let maxOverlapRatio = 0
+    let totalOverlapRatio = 0
+
+    for (const p of placed) {
+      const dx = cand.cxWorld - p.cxWorld
+      const dy = cand.cyWorld - p.cyWorld
+      const d = Math.hypot(dx, dy)
+      if (d < minDist) minDist = d
+
+      const ov = overlapArea(cand, p)
+      if (ov > 0) {
+        const minArea = Math.min(cand.w * cand.h, p.w * p.h)
+        const ratio = minArea > 0 ? ov / minArea : 0
+        if (ratio > maxOverlapRatio) maxOverlapRatio = ratio
+        totalOverlapRatio += ratio
+      }
+    }
+
+    // Mocno karzemy zbytnie przykrycie innego polaroida (powyżej ~28%),
+    // ale lekkie, estetyczne zachodzenie krawędzi (5–22%) jest jak najbardziej OK!
+    const heavyOverlapPenalty = maxOverlapRatio > 0.28 ? (maxOverlapRatio - 0.28) * 6.5 : 0
+    const crowdPenalty = totalOverlapRatio * 0.45
+    return minDist - heavyOverlapPenalty - crowdPenalty
+  }
+
+  const makeBox = (cxNorm: number, cyNorm: number): PlacedBox => {
+    // Dokładne klasyczne proporcje Polaroida (3.5×4.2" = 5:6, wysokość = 1.2 × szerokość)
+    const slotTileW = wMin + rand() * (wMax - wMin)
+    const w = Math.min(0.92, slotTileW * tW)
+    const polaroidRatio = 1.2
+    const rawH = w * worldW * polaroidRatio
+    const h = Math.max(0.24, Math.min(0.62, rawH))
+    const finalW = h === rawH ? w : (h / (worldW * polaroidRatio))
+    const x = Math.max(0.006, Math.min(1 - finalW - 0.006, cxNorm - finalW / 2))
+    const y = Math.max(0.025, Math.min(1 - h - 0.025, cyNorm - h / 2))
+    const sign = rand() < 0.5 ? -1 : 1
+    const rotation = Math.round(sign * (2.5 + rand() * 7.5) * 2) / 2
+    return {
+      x,
+      y,
+      w: finalW,
+      h,
+      cxWorld: (x + finalW / 2) * worldW,
+      cyWorld: y + h / 2,
+      rotation,
+    }
+  }
+
+  // 1) Najpierw po jednym polaroidzie przecinającym KAŻDĄ granicę slajdów (z naprzemiennymi wysokościami Y),
+  // żeby przejścia między slajdami zawsze były ciekawe i nigdy nie skupiały się w jednym pasie.
+  const seamTargets: number[] = []
+  if (tilesX >= 2) {
+    for (let s = 1; s < tilesX; s++) seamTargets.push(s)
+  }
+  const usedForSeams = Math.min(totalSlots, seamTargets.length)
+  for (let i = 0; i < usedForSeams; i++) {
+    const seam = seamTargets[i]
+    const cxTile = seam + (rand() - 0.5) * 0.18
+    const targetY = i % 3 === 0 ? 0.28 : i % 3 === 1 ? 0.72 : 0.5
+    const cy = Math.max(0.2, Math.min(0.8, targetY + (rand() - 0.5) * 0.1))
+    placed.push(makeBox(cxTile * tW, cy))
+  }
+
+  // 2) Pozostałe polaroidy rozkładamy algorytmem best-candidate (Poisson-like):
+  // z 28 losowych kandydatów wybieramy ten o najlepszej odległości i umiarkowanym nakładaniu.
+  const CANDIDATES = 28
+  for (let i = usedForSeams; i < totalSlots; i++) {
+    let best: PlacedBox | null = null
+    let bestScore = -Infinity
+
+    for (let c = 0; c < CANDIDATES; c++) {
+      // Mieszamy pełny losowy rozkład z delikatną zachętą do równomiernego pokrycia osi X
+      const stratify = c < 10
+      const baseTile = stratify
+        ? (((i - usedForSeams + rand()) / Math.max(1, totalSlots - usedForSeams)) * tilesX)
+        : rand() * tilesX
+      const cxNorm = Math.max(0.04, Math.min(0.96, baseTile * tW))
+      const cyNorm = 0.18 + rand() * 0.64
+      const cand = makeBox(cxNorm, cyNorm)
+      const score = scoreCandidate(cand)
+      if (score > bestScore) {
+        bestScore = score
+        best = cand
+      }
+    }
+
+    if (best) placed.push(best)
+  }
+
+  // 3) Sortujemy finalne polaroidy od lewej do prawej (oś X, przy remisie po Y)
+  placed.sort((a, b) => {
+    const ax = a.x + a.w / 2
+    const bx = b.x + b.w / 2
+    if (Math.abs(ax - bx) > 0.015) return ax - bx
+    return a.y + a.h / 2 - (b.y + b.h / 2)
+  })
+
+  // Tworzymy docelowe sloty z subtelnym, naprzemiennym zIndex (ładne przeplatanie warstw)
+  placed.forEach((box, idx) => {
+    result.push({
+      id: nextId(),
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
+      rotation: box.rotation,
+      polaroid: true,
+      noGap: true,
+      lockAspect: true,
+      zIndex: (idx % 3) + 1 + (idx % 2 === 0 ? 1 : 0),
+    })
+  })
+
+  return result
+}
+
 /**
- * Generator dynamicznych karuzel i serii Instagram Story (od 2 do 20 kafelków).
+ * Generator dynamicznych karuzel i serii Instagram Story (od 1 do 20 kafelków).
  * Opcjonalny parametr `targetSlots` pozwala wybrać dokładną liczbę miejsc na zdjęcia
  * niezależnie od liczby kafelków (np. 20 slajdów Story i 45 lub 60 miejsc na zdjęcia).
  */
@@ -171,7 +381,7 @@ export function buildMultiTileTemplate(
   formatId: FormatId = tilesX >= 10 ? 'ig-story' : 'ig-4-5',
   targetSlots?: number,
 ): CollageTemplate {
-  const clampedTiles = Math.max(2, Math.min(20, Math.round(tilesX)))
+  const clampedTiles = Math.max(1, Math.min(20, Math.round(tilesX)))
   const slots: CollageSlot[] = []
   const texts: TextItem[] = []
   const tW = 1 / clampedTiles
@@ -210,6 +420,28 @@ export function buildMultiTileTemplate(
     }
   }
 
+  // Ciągły scrapbook na obu osiach X i Y — polaroidy losowo nachodzą na siebie i przecinają krawędzie slajdów!
+  if (patternId === 'scrapbook') {
+    const hasCustomCount = typeof targetSlots === 'number' && Number.isFinite(targetSlots) && targetSlots > 0
+    const count = hasCustomCount
+      ? Math.max(1, Math.min(200, Math.round(targetSlots!)))
+      : Math.max(3, Math.round(clampedTiles * 2.6))
+
+    const scrapbookSlots = buildScrapbookSlots(clampedTiles, count, formatId, nextId)
+    return {
+      id: `gen-${clampedTiles}-scrapbook-${formatId}-${Date.now()}`,
+      name: `Scrapbook · ${clampedTiles} sl. (${count} zdj.)`,
+      category: formatId === 'ig-story' ? 'story' : 'carousel',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Ciągły scrapbook: ${count} losowo rozłożonych, nachodzących polaroidów przecinających linie slajdów.`,
+      slots: scrapbookSlots,
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 0, radius: 4, background: '#F3ECE2' },
+    }
+  }
+
   // Jeśli użytkownik podał własną liczbę miejsc na zdjęcia, rozkładamy ją równomiernie po wszystkich slajdach
   if (typeof targetSlots === 'number' && Number.isFinite(targetSlots) && targetSlots > 0) {
     const clampedSlots = Math.max(1, Math.min(200, Math.round(targetSlots)))
@@ -220,6 +452,7 @@ export function buildMultiTileTemplate(
       const countForTile = baseCount + (i < remainder ? 1 : 0)
       slots.push(...buildSlotsForTile(i, tW, countForTile, patternId, formatId, nextId))
     }
+    const normalizedSlots = slots.map((s) => fitSlotToPolaroidRatio(s, clampedTiles, formatId))
 
     const patternDefaults: Record<
       Exclude<CarouselPatternId, 'blank' | 'panorama'>,
@@ -241,9 +474,14 @@ export function buildMultiTileTemplate(
         defaults: { margin: 0, gap: 0, radius: 4, background: '#F3EDE4' },
       },
       'polaroid-overlap': {
-        label: 'Scrapbook',
+        label: 'Polaroidy nakładane',
         category: formatId === 'ig-story' ? 'story' : 'carousel',
         defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
+      },
+      scrapbook: {
+        label: 'Scrapbook',
+        category: formatId === 'ig-story' ? 'story' : 'carousel',
+        defaults: { margin: 0, gap: 0, radius: 4, background: '#F3ECE2' },
       },
     }
 
@@ -255,7 +493,7 @@ export function buildMultiTileTemplate(
       tilesX: clampedTiles,
       defaultFormatId: formatId,
       description: `${clampedTiles} slajdów · ${clampedSlots} miejsc na zdjęcia.`,
-      slots,
+      slots: normalizedSlots,
       isDynamic: true,
       patternId,
       defaults: meta.defaults,
@@ -317,7 +555,7 @@ export function buildMultiTileTemplate(
       tilesX: clampedTiles,
       defaultFormatId: formatId,
       description: `Luźno rozłożone polaroidy na ${clampedTiles} slajdach — bez nakładania się.`,
-      slots,
+      slots: slots.map((s) => fitSlotToPolaroidRatio(s, clampedTiles, formatId)),
       isDynamic: true,
       patternId,
       defaults: { margin: 0, gap: 0, radius: 4, background: '#F3EDE4' },
@@ -348,7 +586,7 @@ export function buildMultiTileTemplate(
       tilesX: clampedTiles,
       defaultFormatId: formatId,
       description: `Nakładające się polaroidy płynnie łączące ${clampedTiles} slajdów.`,
-      slots,
+      slots: slots.map((s) => fitSlotToPolaroidRatio(s, clampedTiles, formatId)),
       isDynamic: true,
       patternId,
       defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
@@ -412,7 +650,7 @@ export function buildMultiTileTemplate(
       tilesX: clampedTiles,
       defaultFormatId: formatId,
       description: `Różnorodna seria ${clampedTiles} slajdów z gotowymi układami i napisem otwierającym.`,
-      slots,
+      slots: slots.map((s) => fitSlotToPolaroidRatio(s, clampedTiles, formatId)),
       texts,
       isDynamic: true,
       patternId,
@@ -454,6 +692,7 @@ export function buildMultiTileTemplate(
 export const MULTI_TILE_PRESETS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20] as const
 
 export const CAROUSEL_PATTERNS: { id: CarouselPatternId; label: string }[] = [
+  { id: 'scrapbook', label: 'Scrapbook (polaroidy)' },
   { id: 'story-mix', label: 'Seria Story' },
   { id: 'editorial', label: 'Magazyn' },
   { id: 'polaroid-spaced', label: 'Polaroidy luźne' },

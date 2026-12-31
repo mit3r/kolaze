@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import { getBgGradientPreset, getPhotoFilterCss } from '../data/presets'
 import type {
   CanvasStyle,
   CollageSlot,
@@ -208,8 +209,45 @@ export function renderCollageRegionToCanvas(
   const ratioX = outW / viewW
   const ratioY = outH / canvasH
 
-  ctx.fillStyle = style.background
+  const gradientPreset = getBgGradientPreset(style.bgGradientId)
+  if (gradientPreset) {
+    const grad = ctx.createLinearGradient(0, 0, outW, outH)
+    grad.addColorStop(0, gradientPreset.from)
+    grad.addColorStop(1, gradientPreset.to)
+    ctx.fillStyle = grad
+  } else {
+    ctx.fillStyle = style.background
+  }
   ctx.fillRect(0, 0, outW, outH)
+
+  if (style.paperTexture) {
+    // Subtelna proceduralna faktura papieru scrapbookowego
+    const grainCanvas = document.createElement('canvas')
+    grainCanvas.width = 128
+    grainCanvas.height = 128
+    const gCtx = grainCanvas.getContext('2d')
+    if (gCtx) {
+      let seed = 4219
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647
+        return (seed - 1) / 2147483646
+      }
+      for (let i = 0; i < 1400; i++) {
+        const px = Math.floor(rand() * 128)
+        const py = Math.floor(rand() * 128)
+        const isDark = rand() > 0.45
+        gCtx.fillStyle = isDark ? 'rgba(82, 68, 52, 0.045)' : 'rgba(255, 255, 255, 0.05)'
+        gCtx.fillRect(px, py, rand() > 0.8 ? 2 : 1, 1)
+      }
+      const pattern = ctx.createPattern(grainCanvas, 'repeat')
+      if (pattern) {
+        ctx.save()
+        ctx.fillStyle = pattern
+        ctx.fillRect(0, 0, outW, outH)
+        ctx.restore()
+      }
+    }
+  }
 
   ctx.save()
   ctx.scale(ratioX, ratioY)
@@ -237,11 +275,16 @@ export function renderCollageRegionToCanvas(
     let photoY = -rect.h / 2
     let photoW = rect.w
     let photoH = rect.h
-    let photoRadius = radiusPx
+    const effectiveRadius = (slot.radiusOverride ?? style.radius) * scale
+    let photoRadius = effectiveRadius
+    const customPad =
+      typeof slot.paddingOverride === 'number' && slot.paddingOverride >= 0
+        ? slot.paddingOverride * scale
+        : undefined
 
     if (slot.polaroid) {
-      const pad = Math.round(Math.min(rect.w, rect.h) * 0.045)
-      const bottomPad = Math.round(pad * 3.1)
+      const pad = customPad !== undefined ? customPad : Math.round(rect.w * 0.064)
+      const bottomPad = Math.round(rect.h * 0.19)
 
       ctx.save()
       ctx.shadowColor = 'rgba(28, 22, 18, 0.16)'
@@ -255,7 +298,7 @@ export function renderCollageRegionToCanvas(
         -rect.h / 2,
         rect.w,
         rect.h,
-        Math.min(8 * scale, rect.w * 0.02),
+        slot.radiusOverride !== undefined ? effectiveRadius : Math.min(8 * scale, rect.w * 0.02),
       )
       ctx.fill()
       ctx.restore()
@@ -264,11 +307,26 @@ export function renderCollageRegionToCanvas(
       photoY = -rect.h / 2 + pad
       photoW = Math.max(4, rect.w - pad * 2)
       photoH = Math.max(4, rect.h - pad - bottomPad)
-      photoRadius = Math.max(0, Math.min(radiusPx, 6 * scale))
+      photoRadius =
+        slot.radiusOverride !== undefined
+          ? effectiveRadius
+          : Math.max(0, Math.min(radiusPx, 6 * scale))
+    } else if (customPad !== undefined && customPad > 0) {
+      ctx.save()
+      ctx.fillStyle = '#FFFFFF'
+      traceRoundedRect(ctx, -rect.w / 2, -rect.h / 2, rect.w, rect.h, effectiveRadius)
+      ctx.fill()
+      ctx.restore()
+
+      photoX = -rect.w / 2 + customPad
+      photoY = -rect.h / 2 + customPad
+      photoW = Math.max(4, rect.w - customPad * 2)
+      photoH = Math.max(4, rect.h - customPad * 2)
     }
 
     const transform = slotTransforms[slot.id]
     const photo = transform ? photos[transform.photoId] : undefined
+    const slotFilterCss = getPhotoFilterCss(slot.photoFilterOverride ?? style.photoFilter)
 
     ctx.save()
     traceRoundedRect(ctx, photoX, photoY, photoW, photoH, photoRadius)
@@ -283,13 +341,35 @@ export function renderCollageRegionToCanvas(
       if (normalizedRot !== 0) ctx.rotate((normalizedRot * Math.PI) / 180)
       ctx.imageSmoothingEnabled = true
       ctx.imageSmoothingQuality = 'high'
+      if (slotFilterCss !== 'none') {
+        ctx.filter = slotFilterCss
+      }
       ctx.drawImage(photo.image, -drawW / 2, -drawH / 2, drawW, drawH)
+      if (slotFilterCss !== 'none') {
+        ctx.filter = 'none'
+      }
     } else {
       ctx.fillStyle = '#EAE4DB'
       ctx.fillRect(photoX, photoY, photoW, photoH)
     }
 
     ctx.restore()
+
+    // Podpis / data w dolnym pasku polaroida
+    if (slot.polaroid && slot.caption?.trim()) {
+      const pad = customPad !== undefined ? customPad : Math.round(rect.w * 0.064)
+      const bottomPad = Math.round(rect.h * 0.19)
+      const capSize = Math.max(12 * scale, Math.round(bottomPad * 0.54))
+      ctx.save()
+      const capFont = slot.captionFont ?? "'Caveat', cursive"
+      ctx.font = `500 ${capSize}px ${capFont}`
+      ctx.fillStyle = '#3B322B'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(slot.caption.trim(), 0, rect.h / 2 - bottomPad / 2, Math.max(20, rect.w - pad * 2))
+      ctx.restore()
+    }
+
     ctx.restore()
   }
 

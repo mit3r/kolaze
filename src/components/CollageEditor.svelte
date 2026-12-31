@@ -6,6 +6,7 @@
     Move,
     RotateCw,
   } from '@lucide/svelte'
+  import { getBgGradientPreset, getPhotoFilterCss } from '../data/presets'
   import type {
     CanvasStyle,
     CollageSlot,
@@ -99,6 +100,7 @@
     centerX: number
     centerY: number
     startAngle: number
+    lockAspect: boolean
     moved: boolean
   }
 
@@ -188,6 +190,26 @@
     [...template.slots].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)),
   )
 
+  const displayNumberBySlotId = $derived.by(() => {
+    const byX = [...template.slots].sort((a, b) => {
+      const ax = a.x + a.w / 2
+      const bx = b.x + b.w / 2
+      if (Math.abs(ax - bx) > 0.015) return ax - bx
+      return a.y + a.h / 2 - (b.y + b.h / 2)
+    })
+    const map: Record<string, number> = {}
+    byX.forEach((s, i) => {
+      map[s.id] = i + 1
+    })
+    return map
+  })
+
+  const stageBgStyle = $derived.by(() => {
+    const grad = getBgGradientPreset(style.bgGradientId)
+    return grad ? `background: ${grad.css};` : `background-color: ${style.background};`
+  })
+  const photoFilterCss = $derived(getPhotoFilterCss(style.photoFilter))
+
   function handleWindowPointerMove(e: PointerEvent) {
     if (photoDrag && e.pointerId === photoDrag.pointerId) {
       e.preventDefault()
@@ -235,9 +257,34 @@
         const dw = rawDx / innerW
         const dh = rawDy / innerH
         const minW = Math.min(0.18, 0.25 / template.tilesX)
-        const nextW = Math.max(minW, Math.min(1 - frameDrag.origX, frameDrag.origW + dw))
-        const nextH = Math.max(0.08, Math.min(1 - frameDrag.origY, frameDrag.origH + dh))
-        onUpdateSlot(frameDrag.slotId, { w: nextW, h: nextH })
+        const minH = 0.08
+        const maxW = 1 - frameDrag.origX
+        const maxH = 1 - frameDrag.origY
+
+        if (frameDrag.lockAspect || e.shiftKey) {
+          const origPxW = frameDrag.origW * innerW
+          const origPxH = frameDrag.origH * innerH
+          const aspect = origPxH > 0 ? origPxW / origPxH : 1
+
+          const deltaPx = Math.abs(rawDx) >= Math.abs(rawDy) ? rawDx : rawDy * aspect
+          let nextPxW = origPxW + deltaPx
+          let nextPxH = nextPxW / aspect
+
+          // Clamp to min/max while keeping aspect ratio intact
+          const minPxW = Math.max(minW * innerW, minH * innerH * aspect)
+          const maxPxW = Math.min(maxW * innerW, maxH * innerH * aspect)
+          nextPxW = Math.max(minPxW, Math.min(maxPxW, nextPxW))
+          nextPxH = nextPxW / aspect
+
+          onUpdateSlot(frameDrag.slotId, {
+            w: nextPxW / innerW,
+            h: nextPxH / innerH,
+          })
+        } else {
+          const nextW = Math.max(minW, Math.min(maxW, frameDrag.origW + dw))
+          const nextH = Math.max(minH, Math.min(maxH, frameDrag.origH + dh))
+          onUpdateSlot(frameDrag.slotId, { w: nextW, h: nextH })
+        }
       } else if (frameDrag.kind === 'rotate') {
         const currentAngle =
           (Math.atan2(e.clientY - frameDrag.centerY, e.clientX - frameDrag.centerX) * 180) / Math.PI
@@ -350,6 +397,7 @@
       centerX: 0,
       centerY: 0,
       startAngle: 0,
+      lockAspect: Boolean(slot.lockAspect),
       moved: false,
     }
   }
@@ -374,6 +422,7 @@
       centerX: 0,
       centerY: 0,
       startAngle: 0,
+      lockAspect: Boolean(slot.lockAspect),
       moved: false,
     }
   }
@@ -403,6 +452,7 @@
       centerX,
       centerY,
       startAngle,
+      lockAspect: Boolean(slot.lockAspect),
       moved: false,
     }
   }
@@ -522,10 +572,11 @@
         'collage-stage',
         isDraggingFileOverStage ? 'collage-stage--file-over' : '',
         isLayoutEdit ? 'collage-stage--layout-edit' : '',
+        style.paperTexture ? 'collage-stage--paper' : '',
       ]
         .filter(Boolean)
         .join(' ')}
-      style="width: {stageW}px; height: {stageH}px; background-color: {style.background}; flex-shrink: 0;"
+      style="width: {stageW}px; height: {stageH}px; {stageBgStyle} flex-shrink: 0;"
     >
       {#if sortedSlots.length === 0 && texts.length === 0}
         <div class="stage-empty-state">
@@ -534,20 +585,34 @@
         </div>
       {/if}
 
-      {#each sortedSlots as slot, idx (slot.id)}
+      {#each sortedSlots as slot (slot.id)}
         {@const rect = getSlotRect(slot, stageW, stageH, style.margin * fitScale, style.gap * fitScale)}
         {@const transform = slotTransforms[slot.id]}
         {@const photo = transform ? photos[transform.photoId] : undefined}
         {@const isSelected = selectedSlotId === slot.id}
         {@const isSwapSource = swapSourceSlotId === slot.id}
         {@const isDragTarget = dragOverSlotId === slot.id}
-        {@const pad = slot.polaroid ? Math.round(Math.min(rect.w, rect.h) * 0.045) : 0}
-        {@const bottomPad = slot.polaroid ? Math.round(pad * 3.1) : 0}
+        {@const customPad =
+          typeof slot.paddingOverride === 'number' && slot.paddingOverride >= 0
+            ? slot.paddingOverride * fitScale
+            : undefined}
+        {@const pad = slot.polaroid
+          ? customPad !== undefined
+            ? customPad
+            : Math.round(rect.w * 0.064)
+          : (customPad ?? 0)}
+        {@const bottomPad = slot.polaroid ? Math.round(rect.h * 0.19) : pad}
         {@const photoW = Math.max(4, rect.w - pad * 2)}
         {@const photoH = Math.max(4, rect.h - pad - bottomPad)}
+        {@const effectiveRadius = (slot.radiusOverride ?? style.radius) * fitScale}
         {@const radiusPx = slot.polaroid
-          ? Math.max(0, Math.min(style.radius * fitScale, 6 * fitScale))
-          : style.radius * fitScale}
+          ? slot.radiusOverride !== undefined
+            ? effectiveRadius
+            : Math.max(0, Math.min(style.radius * fitScale, 6 * fitScale))
+          : effectiveRadius}
+        {@const slotFilterCss = slot.photoFilterOverride
+          ? getPhotoFilterCss(slot.photoFilterOverride)
+          : photoFilterCss}
         {@const metrics =
           photo && transform
             ? computeCoverDrawMetrics(photo.width, photo.height, photoW, photoH, transform)
@@ -574,8 +639,13 @@
             height: {rect.h}px;
             transform: {slot.rotation ? `rotate(${slot.rotation}deg)` : 'none'};
             z-index: {isSelected ? 50 : (slot.zIndex ?? 1)};
-            padding: {slot.polaroid ? `${pad}px ${pad}px ${bottomPad}px` : '0'};
-            border-radius: {slot.polaroid ? Math.min(8 * fitScale, rect.w * 0.02) : radiusPx}px;
+            padding: {slot.polaroid || (customPad !== undefined && customPad > 0) ? `${pad}px ${pad}px ${bottomPad}px` : '0'};
+            background: {!slot.polaroid && customPad !== undefined && customPad > 0 ? '#FFFFFF' : undefined};
+            border-radius: {slot.polaroid
+              ? slot.radiusOverride !== undefined
+                ? effectiveRadius
+                : Math.min(8 * fitScale, rect.w * 0.02)
+              : radiusPx}px;
           "
           onclick={(e) => {
             e.stopPropagation()
@@ -624,6 +694,7 @@
                   height: {metrics.drawH}px;
                   left: calc(50% + {metrics.offsetX}px);
                   top: calc(50% + {metrics.offsetY}px);
+                  filter: {slotFilterCss};
                   transform: translate(-50%, -50%) {transform.flipH ? 'scaleX(-1)' : ''} {metrics.normalizedRot ? `rotate(${metrics.normalizedRot}deg)` : ''};
                 "
               />
@@ -631,7 +702,7 @@
               <div class="collage-slot__placeholder">
                 <ImagePlus size={Math.max(14, Math.min(24, Math.min(photoW, photoH) * 0.24))} />
                 {#if photoW > 52 && photoH > 40}
-                  <span>{idx + 1}</span>
+                  <span>{displayNumberBySlotId[slot.id] ?? 1}</span>
                 {/if}
               </div>
             {/if}
@@ -643,6 +714,19 @@
               </div>
             {/if}
           </div>
+
+          {#if slot.polaroid && slot.caption?.trim()}
+            <div
+              class="polaroid-caption"
+              style="
+                height: {bottomPad}px;
+                font-size: {Math.max(8, bottomPad * 0.56)}px;
+                font-family: {slot.captionFont ?? "'Caveat', cursive"};
+              "
+            >
+              {slot.caption}
+            </div>
+          {/if}
 
           <!-- UCHWYTY DO ZMIANY ROZMIARU I OBROTU W TRYBIE EDYCJA -->
           {#if isLayoutEdit && isSelected && !layoutLocked}

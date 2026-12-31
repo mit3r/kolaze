@@ -5,9 +5,10 @@
   interface Props {
     template: CollageTemplate
     active?: boolean
+    large?: boolean
   }
 
-  let { template, active = false }: Props = $props()
+  let { template, active = false, large = false }: Props = $props()
 
   const fmt = $derived(INSTAGRAM_FORMATS[template.defaultFormatId])
   // Dla bardzo szerokich serii (10-20 kafelków) pokaż w miniaturce reprezentatywny wycinek max 6 kafelków
@@ -72,7 +73,7 @@
   )
 </script>
 
-<svg viewBox="0 0 100 60" class="thumb-svg" aria-hidden="true">
+<svg viewBox="0 0 100 60" class={['thumb-svg', large ? 'thumb-svg--large' : ''].filter(Boolean).join(' ')} aria-hidden="true">
   <rect
     x={dims.startX}
     y={dims.startY}
@@ -160,5 +161,10 @@
     width: 100%;
     height: 56px;
     display: block;
+  }
+
+  .thumb-svg--large {
+    height: auto;
+    aspect-ratio: 100 / 60;
   }
 </style>

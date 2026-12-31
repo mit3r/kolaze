@@ -13,8 +13,6 @@
     ChevronRight,
     Copy,
     Download,
-    FileDown,
-    FileUp,
     FlipHorizontal2,
     FolderArchive,
     Frame,
@@ -25,7 +23,6 @@
     Lock,
     PanelLeftClose,
     PanelLeftOpen,
-    Pencil,
     Plus,
     Redo2,
     RefreshCw,
@@ -44,16 +41,17 @@
   import CarouselPreview from './components/CarouselPreview.svelte'
   import CollageEditor from './components/CollageEditor.svelte'
   import ConfirmActionModal from './components/ConfirmActionModal.svelte'
+  import PolaroidPrintSheet from './components/PolaroidPrintSheet.svelte'
   import SaveTemplateModal from './components/SaveTemplateModal.svelte'
-  import TemplateThumb from './components/TemplateThumb.svelte'
+  import TemplatePickerScreen from './components/TemplatePickerScreen.svelte'
   import TileLayoutThumb from './components/TileLayoutThumb.svelte'
   import { FONT_OPTIONS, TEXT_COLOR_SWATCHES } from './data/fonts'
   import { FORMAT_LIST, INSTAGRAM_FORMATS } from './data/formats'
+  import { BG_GRADIENTS, PHOTO_FILTERS } from './data/presets'
   import {
     buildMultiTileTemplate,
-    CAROUSEL_PATTERNS,
     COLLAGE_TEMPLATES,
-    MULTI_TILE_PRESETS,
+    fitSlotToPolaroidRatio,
   } from './data/templates'
   import { TILE_LAYOUT_PRESETS } from './data/tileLayouts'
   import type {
@@ -65,8 +63,8 @@
     FormatId,
     HistorySnapshot,
     PhotoAsset,
+    ProjectDraft,
     SlotTransform,
-    TemplateCategory,
     TextItem,
     TileLayoutPreset,
   } from './types'
@@ -107,15 +105,6 @@
     { value: 'rgba(34,30,26,0.72)', label: 'Ciemne' },
   ]
 
-  const CATEGORIES: { id: TemplateCategory; label: string }[] = [
-    { id: 'all', label: 'Wszystkie' },
-    { id: 'story', label: 'Story (10–20)' },
-    { id: 'carousel', label: 'Karuzela' },
-    { id: 'text', label: 'Z napisem' },
-    { id: 'editorial', label: 'Magazyn' },
-    { id: 'single', label: 'Pojedyncze' },
-  ]
-
   const MAX_HISTORY = 35
 
   function createDefaultTransform(photoId: string): SlotTransform {
@@ -132,6 +121,9 @@
   function makeStyleFromTemplate(tpl: CollageTemplate, prev?: CanvasStyle): CanvasStyle {
     return {
       background: tpl.defaults?.background ?? prev?.background ?? '#F6F0E8',
+      bgGradientId: undefined,
+      paperTexture: prev?.paperTexture ?? false,
+      photoFilter: prev?.photoFilter ?? 'none',
       margin: tpl.defaults?.margin ?? prev?.margin ?? 18,
       gap: tpl.defaults?.gap ?? prev?.gap ?? 0,
       radius: tpl.defaults?.radius ?? prev?.radius ?? 4,
@@ -158,6 +150,12 @@
         r: s.rotation ?? 0,
         p: Boolean(s.polaroid),
         z: s.zIndex ?? 0,
+        c: s.caption ?? '',
+        cf: s.captionFont ?? '',
+        la: Boolean(s.lockAspect),
+        ro: s.radiusOverride ?? null,
+        po: s.paddingOverride ?? null,
+        fo: s.photoFilterOverride ?? '',
       })),
       formatId: fmtId,
       texts: txts.map((t) => ({
@@ -172,6 +170,9 @@
         b: t.bgColor ?? '',
       })),
       bg: st.background,
+      bgG: st.bgGradientId ?? '',
+      pap: Boolean(st.paperTexture),
+      flt: st.photoFilter ?? 'none',
       m: st.margin,
       g: st.gap,
       rad: st.radius,
@@ -195,8 +196,10 @@
   const defaultTemplate =
     COLLAGE_TEMPLATES.find((t) => t.id === 'text-memories-polaroid') ?? COLLAGE_TEMPLATES[0]
 
-  let category = $state<TemplateCategory>('all')
   let customTemplates = $state<CollageTemplate[]>([])
+  let appView = $state<'picker' | 'editor' | 'print-a4'>('picker')
+  let hasEnteredEditor = $state(false)
+  let savedDraftOnLoad = $state<ProjectDraft | null>(null)
   let activeTemplate = $state<CollageTemplate>(cloneTemplate(defaultTemplate))
   let formatId = $state<FormatId>(defaultTemplate.defaultFormatId)
   let photos = $state<Record<string, PhotoAsset>>({})
@@ -225,10 +228,11 @@
   let redoStack = $state<HistorySnapshot[]>([])
 
   // Stan nawigacji i paneli
-  let leftTab = $state<'templates' | 'blocks' | 'photos'>('templates')
+  let leftTab = $state<'blocks' | 'photos'>('blocks')
   let leftPanelCollapsed = $state(false)
   let rightTab = $state<'style' | 'text' | 'export'>('style')
-  let mobileDrawer = $state<'none' | 'templates' | 'options'>('none')
+  let styleScope = $state<'collage' | 'slot'>('collage')
+  let mobileDrawer = $state<'none' | 'blocks' | 'options'>('none')
 
   let editorMode = $state<EditorMode>('photos')
   let layoutLocked = $state(false)
@@ -271,16 +275,6 @@
     summary: string
     onAfterSave?: () => void
   } | null>(null)
-
-  // Generator dynamicznych karuzel / serii Story (2–20 kafelków)
-  let genTiles = $state<number>(10)
-  let genPattern = $state<CarouselPatternId>('story-mix')
-  let genFormat = $state<FormatId>('ig-story')
-  let genCustomSlots = $state<boolean>(false)
-  let genSlotCount = $state<number>(30)
-
-  const genSupportsCustomSlots = $derived(genPattern !== 'blank' && genPattern !== 'panorama')
-  const genAvgPerTile = $derived((genSlotCount / Math.max(1, genTiles)).toFixed(1).replace('.', ','))
 
   let isExporting = $state(false)
   let exportProgress = $state<string | null>(null)
@@ -355,6 +349,31 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
       e.preventDefault()
       handleRedo()
+      return
+    }
+
+    // Precyzyjne przesuwanie zaznaczonej ramki strzałkami klawiatury w trybie Edycja
+    if (
+      editorMode === 'edit' &&
+      !layoutLocked &&
+      selectedSlotId &&
+      ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)
+    ) {
+      const slot = activeTemplate.slots.find((s) => s.id === selectedSlotId)
+      if (!slot) return
+      e.preventDefault()
+      const step = e.shiftKey ? 0.02 : 0.004
+      let dx = 0
+      let dy = 0
+      if (e.key === 'ArrowLeft') dx = -step / Math.max(1, activeTemplate.tilesX)
+      if (e.key === 'ArrowRight') dx = step / Math.max(1, activeTemplate.tilesX)
+      if (e.key === 'ArrowUp') dy = -step
+      if (e.key === 'ArrowDown') dy = step
+      pushHistory()
+      handleUpdateSlot(slot.id, {
+        x: Math.max(-0.02, Math.min(1.02 - slot.w, slot.x + dx)),
+        y: Math.max(-0.02, Math.min(1.02 - slot.h, slot.y + dy)),
+      })
     }
   }
 
@@ -365,15 +384,7 @@
 
     const draft = loadProjectDraft()
     if (draft) {
-      activeTemplate = cloneTemplate(draft.template)
-      formatId = draft.formatId
-      texts = draft.texts.map((t) => ({ ...t }))
-      style = {
-        ...style,
-        ...draft.style,
-      }
-      baselineSignature = serializeStateForDirtyCheck(activeTemplate, formatId, texts, style)
-      draftRestoredBanner = true
+      savedDraftOnLoad = draft
     }
 
     hydrated = true
@@ -398,7 +409,7 @@
 
   // Autozapis kopii roboczej projektu (układ, ramki, napisy, styl)
   $effect(() => {
-    if (!hydrated) return
+    if (!hydrated || !hasEnteredEditor) return
     const snapshot = {
       version: 1 as const,
       savedAt: new Date().toISOString(),
@@ -407,6 +418,9 @@
       texts: texts.map((t) => ({ ...t })),
       style: {
         background: style.background,
+        bgGradientId: style.bgGradientId,
+        paperTexture: style.paperTexture,
+        photoFilter: style.photoFilter,
         margin: style.margin,
         gap: style.gap,
         radius: style.radius,
@@ -416,6 +430,7 @@
     if (draftTimer) window.clearTimeout(draftTimer)
     draftTimer = window.setTimeout(() => {
       saveProjectDraft(snapshot)
+      savedDraftOnLoad = snapshot
     }, 500)
   })
 
@@ -434,11 +449,6 @@
   }
 
   const activeFormat = $derived(INSTAGRAM_FORMATS[formatId])
-  const filteredTemplates = $derived(
-    category === 'all'
-      ? COLLAGE_TEMPLATES
-      : COLLAGE_TEMPLATES.filter((t) => t.category === category),
-  )
   const filledCount = $derived(
     activeTemplate.slots.filter((s) =>
       Boolean(slotTransforms[s.id] && photos[slotTransforms[s.id].photoId]),
@@ -494,10 +504,34 @@
     slotTransforms = nextTransforms
     baselineSignature = serializeStateForDirtyCheck(cloned, cloned.defaultFormatId, texts, style)
     draftRestoredBanner = false
+    hasEnteredEditor = true
+    appView = 'editor'
+    if (cloned.patternId === 'blank') editorMode = 'edit'
 
-    if (closeDrawer && mobileDrawer === 'templates') {
+    if (closeDrawer && mobileDrawer === 'blocks') {
       mobileDrawer = 'none'
     }
+  }
+
+  function handleContinueSavedDraft() {
+    if (!savedDraftOnLoad) return
+    const draft = savedDraftOnLoad
+    activeTemplate = cloneTemplate(draft.template)
+    formatId = draft.formatId
+    texts = draft.texts.map((t) => ({ ...t }))
+    style = {
+      ...style,
+      ...draft.style,
+    }
+    baselineSignature = serializeStateForDirtyCheck(activeTemplate, formatId, texts, style)
+    draftRestoredBanner = true
+    hasEnteredEditor = true
+    appView = 'editor'
+  }
+
+  function handleOpenTemplatePicker() {
+    appView = 'picker'
+    mobileDrawer = 'none'
   }
 
   function requestProtectedChange(title: string, description: string, action: () => void, confirmLabel = 'Zmień mimo to', danger = false) {
@@ -523,6 +557,10 @@
   }
 
   function handleSelectTemplate(nextTemplate: CollageTemplate, closeDrawer = true) {
+    if (!hasEnteredEditor) {
+      applyTemplateImmediate(nextTemplate, closeDrawer)
+      return
+    }
     const desc =
       filledCount > 0 && isLayoutModified
         ? `Masz już ${filledCount} uzupełnionych zdjęć i wprowadzone zmiany w układzie. Zmiana szablonu zastąpi obecny układ.`
@@ -538,21 +576,6 @@
     )
   }
 
-  function applyGenerator() {
-    const desiredSlots = genCustomSlots && genSupportsCustomSlots ? genSlotCount : undefined
-    const generated = buildMultiTileTemplate(genTiles, genPattern, genFormat, desiredSlots)
-    requestProtectedChange(
-      'Utworzyć nowy układ?',
-      'Masz już wprowadzoną pracę na płótnie. Utworzenie nowego układu z kreatora zastąpi obecny układ i rozkład ramek.',
-      () => {
-        applyTemplateImmediate(generated, true)
-        if (genPattern === 'blank') editorMode = 'edit'
-        showToast(`Utworzono: ${generated.name}`)
-      },
-      'Utwórz nowy układ',
-    )
-  }
-
   function handleFitSlotsToPhotos() {
     const needed = Math.min(200, photoOrder.length)
     if (needed <= 0) return
@@ -565,11 +588,6 @@
     const tiles = Math.max(2, activeTemplate.tilesX)
     const generated = buildMultiTileTemplate(tiles, nextPattern, formatId, needed)
     applyTemplateImmediate(generated, false)
-    genTiles = tiles
-    genPattern = nextPattern
-    genFormat = formatId
-    genCustomSlots = true
-    genSlotCount = needed
     showToast(`Rozszerzono układ do ${needed} miejsc na zdjęcia`)
   }
 
@@ -718,6 +736,89 @@
     showToast(`Dodano slajd #${newN}`)
   }
 
+  function handleDuplicateActiveSlide() {
+    if (activeTemplate.tilesX >= 20) {
+      showToast('Maksymalnie 20 slajdów w jednej serii.')
+      return
+    }
+    pushHistory()
+    const oldN = activeTemplate.tilesX
+    const newN = oldN + 1
+    const oldTileW = 1 / oldN
+    const newTileW = 1 / newN
+    const targetIdx = activeTileIndex
+
+    const nextSlots: CollageSlot[] = []
+    for (const s of activeTemplate.slots) {
+      const sTile = getSlotTileIndex(s, oldN)
+      const localX = s.x - sTile * oldTileW
+      const shiftedTile = sTile > targetIdx ? sTile + 1 : sTile
+      nextSlots.push({
+        ...s,
+        x: shiftedTile * newTileW + localX * (newTileW / oldTileW),
+        w: s.w * (newTileW / oldTileW),
+      })
+      if (sTile === targetIdx) {
+        nextSlots.push({
+          ...s,
+          id: `dup-${Date.now()}-${slotCounter++}`,
+          x: (targetIdx + 1) * newTileW + localX * (newTileW / oldTileW),
+          w: s.w * (newTileW / oldTileW),
+        })
+      }
+    }
+
+    const nextTexts: TextItem[] = []
+    for (const t of texts) {
+      const tTile = Math.max(0, Math.min(oldN - 1, Math.floor(t.x * oldN)))
+      const localX = t.x - tTile * oldTileW
+      const shiftedTile = tTile > targetIdx ? tTile + 1 : tTile
+      nextTexts.push({
+        ...t,
+        x: shiftedTile * newTileW + localX * (newTileW / oldTileW),
+      })
+      if (tTile === targetIdx) {
+        nextTexts.push({
+          ...t,
+          id: `txt-${Date.now()}-${textCounter++}`,
+          x: (targetIdx + 1) * newTileW + localX * (newTileW / oldTileW),
+        })
+      }
+    }
+
+    activeTemplate = { ...activeTemplate, tilesX: newN, slots: nextSlots }
+    texts = nextTexts
+    handleJumpToTile(targetIdx + 1)
+    showToast(`Zduplikowano slajd #${targetIdx + 1} → #${targetIdx + 2}`)
+  }
+
+  function handleSwapSlideWith(dir: -1 | 1) {
+    const a = activeTileIndex
+    const b = a + dir
+    if (b < 0 || b >= activeTemplate.tilesX) return
+    pushHistory()
+    const tileW = 1 / activeTemplate.tilesX
+
+    const nextSlots = activeTemplate.slots.map((s) => {
+      const sTile = getSlotTileIndex(s, activeTemplate.tilesX)
+      if (sTile === a) return { ...s, x: s.x + (b - a) * tileW }
+      if (sTile === b) return { ...s, x: s.x + (a - b) * tileW }
+      return s
+    })
+
+    const nextTexts = texts.map((t) => {
+      const tTile = Math.max(0, Math.min(activeTemplate.tilesX - 1, Math.floor(t.x * activeTemplate.tilesX)))
+      if (tTile === a) return { ...t, x: t.x + (b - a) * tileW }
+      if (tTile === b) return { ...t, x: t.x + (a - b) * tileW }
+      return t
+    })
+
+    activeTemplate = { ...activeTemplate, slots: nextSlots }
+    texts = nextTexts
+    handleJumpToTile(b)
+    showToast(`Zamieniono slajd #${a + 1} z #${b + 1}`)
+  }
+
   function handleRemoveActiveSlide() {
     if (activeTemplate.tilesX <= 1) {
       showToast('Kolaż musi mieć co najmniej 1 slajd.')
@@ -817,17 +918,22 @@
     }
 
     const maxZ = baseSlots.reduce((m, s) => Math.max(m, s.zIndex ?? 1), 1)
-    const createdSlots: CollageSlot[] = preset.slots.map((ps, idx) => ({
-      id: `blk-${Date.now()}-${slotCounter++}-${idx}`,
-      x: base + ps.x * tileW,
-      y: ps.y,
-      w: ps.w * tileW,
-      h: ps.h,
-      rotation: ps.rotation,
-      zIndex: maxZ + (ps.zIndex ?? idx + 1),
-      polaroid: ps.polaroid,
-      noGap: ps.noGap,
-    }))
+    const createdSlots: CollageSlot[] = preset.slots.map((ps, idx) => {
+      const baseSlot: CollageSlot = {
+        id: `blk-${Date.now()}-${slotCounter++}-${idx}`,
+        x: base + ps.x * tileW,
+        y: ps.y,
+        w: ps.w * tileW,
+        h: ps.h,
+        rotation: ps.rotation,
+        zIndex: maxZ + (ps.zIndex ?? idx + 1),
+        polaroid: ps.polaroid,
+        noGap: ps.noGap,
+      }
+      return baseSlot.polaroid
+        ? fitSlotToPolaroidRatio(baseSlot, activeTemplate.tilesX, formatId)
+        : baseSlot
+    })
 
     activeTemplate = {
       ...activeTemplate,
@@ -843,11 +949,79 @@
   }
 
   // ==================== RAMKI I EDYCJA ====================
+  function handleChangeFormat(nextFormatId: FormatId) {
+    if (nextFormatId === formatId) return
+    const prevFormat = INSTAGRAM_FORMATS[formatId]
+    const nextFormat = INSTAGRAM_FORMATS[nextFormatId]
+    const prevTotalW = prevFormat.width * activeTemplate.tilesX
+    const prevTotalH = prevFormat.height
+    const nextTotalW = nextFormat.width * activeTemplate.tilesX
+    const nextTotalH = nextFormat.height
+
+    const updatedSlots = activeTemplate.slots.map((slot) => {
+      if (slot.polaroid) {
+        return fitSlotToPolaroidRatio(slot, activeTemplate.tilesX, nextFormatId)
+      }
+      if (!slot.lockAspect) return slot
+
+      // Zachowaj dotychczasowe proporcje pikseli dla ramek z zablokowanymi proporcjami
+      const prevPxW = slot.w * prevTotalW
+      const prevPxH = slot.h * prevTotalH
+      const ratioHPerW = prevPxW > 0 ? prevPxH / prevPxW : 1
+      const cx = slot.x + slot.w / 2
+      const cy = slot.y + slot.h / 2
+
+      let w = slot.w
+      let h = (w * nextTotalW * ratioHPerW) / nextTotalH
+      if (h > 0.94) {
+        h = 0.94
+        w = (h * nextTotalH) / (nextTotalW * ratioHPerW)
+      }
+      if (w > 0.96) {
+        w = 0.96
+        h = (w * nextTotalW * ratioHPerW) / nextTotalH
+      }
+      return {
+        ...slot,
+        w,
+        h,
+        x: Math.max(0.005, Math.min(1 - w - 0.005, cx - w / 2)),
+        y: Math.max(0.015, Math.min(1 - h - 0.015, cy - h / 2)),
+      }
+    })
+
+    activeTemplate = { ...activeTemplate, slots: updatedSlots }
+    formatId = nextFormatId
+  }
+
   function handleUpdateSlot(slotId: string, partial: Partial<CollageSlot>) {
     activeTemplate = {
       ...activeTemplate,
       slots: activeTemplate.slots.map((s) => (s.id === slotId ? { ...s, ...partial } : s)),
     }
+  }
+
+  function applySlotAspectRatio(slot: CollageSlot, ratioW: number, ratioH: number) {
+    pushHistory()
+    const totalW = activeFormat.width * activeTemplate.tilesX
+    const totalH = activeFormat.height
+    const curPxW = slot.w * totalW
+    const curCenterY = slot.y + slot.h / 2
+    const targetPxH = curPxW * (ratioH / ratioW)
+    const nextH = Math.max(0.08, Math.min(0.96, targetPxH / totalH))
+    const nextY = Math.max(0.01, Math.min(0.99 - nextH, curCenterY - nextH / 2))
+    handleUpdateSlot(slot.id, { h: nextH, y: nextY, lockAspect: true })
+    showToast(`Ustawiono proporcje ${ratioW}:${ratioH}`)
+  }
+
+  function resetSlotStyleOverrides(slotId: string) {
+    pushHistory()
+    handleUpdateSlot(slotId, {
+      radiusOverride: undefined,
+      paddingOverride: undefined,
+      photoFilterOverride: undefined,
+    })
+    showToast('Przywrócono styl całego kolażu dla tego zdjęcia')
   }
 
   function handleAddSlot(asPolaroid = false, forceTileIdx?: number) {
@@ -858,8 +1032,12 @@
       Math.max(0, forceTileIdx ?? activeTileIndex),
     )
     const tileW = 1 / activeTemplate.tilesX
-    const w = tileW * (asPolaroid ? 0.68 : 0.64)
-    const h = asPolaroid ? 0.56 : 0.44
+    const totalW = activeFormat.width * activeTemplate.tilesX
+    const totalH = activeFormat.height
+    const w = tileW * (asPolaroid ? 0.64 : 0.64)
+    const h = asPolaroid
+      ? Math.max(0.24, Math.min(0.76, (w * totalW * 1.2) / totalH))
+      : 0.44
     const offset = ((slotCounter % 4) - 1.5) * 0.025
     const x = Math.max(
       0.005,
@@ -878,6 +1056,7 @@
       zIndex: maxZ + 1,
       polaroid: asPolaroid,
       noGap: asPolaroid ? true : undefined,
+      lockAspect: asPolaroid ? true : false,
     }
 
     activeTemplate = {
@@ -1092,6 +1271,10 @@
       return
     }
     selectedSlotId = slotId
+    if (editorMode === 'edit') {
+      rightTab = 'style'
+      styleScope = 'slot'
+    }
   }
 
   function handleSelectText(textId: string) {
@@ -1104,6 +1287,7 @@
   function handleDeselectAll() {
     selectedSlotId = null
     selectedTextId = null
+    styleScope = 'collage'
   }
 
   function handleAddText() {
@@ -1231,9 +1415,11 @@
 
   function handleDiscardDraft() {
     clearProjectDraft()
+    savedDraftOnLoad = null
     draftRestoredBanner = false
-    applyTemplateImmediate(defaultTemplate, false)
-    showToast('Rozpoczęto czysty projekt')
+    hasEnteredEditor = false
+    appView = 'picker'
+    showToast('Usunięto szkic ostatniego projektu')
   }
 
   async function handleExportFull() {
@@ -1327,6 +1513,26 @@
     }}
   />
 
+  {#if appView === 'print-a4'}
+    <PolaroidPrintSheet onBack={() => (appView = 'picker')} />
+  {:else if appView === 'picker'}
+    <TemplatePickerScreen
+      {customTemplates}
+      activeTemplateId={hasEnteredEditor ? activeTemplate.id : null}
+      hasDraft={Boolean(savedDraftOnLoad)}
+      draft={savedDraftOnLoad}
+      canReturnToEditor={hasEnteredEditor}
+      onSelectTemplate={(tpl) => handleSelectTemplate(tpl, true)}
+      onOpenPrintA4={() => (appView = 'print-a4')}
+      onContinueDraft={handleContinueSavedDraft}
+      onDiscardDraft={handleDiscardDraft}
+      onReturnToEditor={() => (appView = 'editor')}
+      onRenameCustomTemplate={openRenameCustomTemplateModal}
+      onDeleteCustomTemplate={handleDeleteCustomTemplate}
+      onExportCustomTemplates={handleExportCustomTemplates}
+      onImportCustomTemplates={() => importJsonInputEl?.click()}
+    />
+  {:else}
   <!-- NAGŁÓWEK -->
   <header class="topbar">
     <div class="topbar__brand">
@@ -1334,8 +1540,8 @@
         type="button"
         class="icon-btn desktop-only-btn"
         onclick={toggleLeftPanel}
-        title={leftPanelCollapsed ? 'Pokaż panel szablonów' : 'Schowaj panel szablonów'}
-        aria-label={leftPanelCollapsed ? 'Pokaż panel szablonów' : 'Schowaj panel szablonów'}
+        title={leftPanelCollapsed ? 'Pokaż panel bloków i zdjęć' : 'Schowaj panel bloków i zdjęć'}
+        aria-label={leftPanelCollapsed ? 'Pokaż panel bloków i zdjęć' : 'Schowaj panel bloków i zdjęć'}
       >
         {#if leftPanelCollapsed}
           <PanelLeftOpen size={18} />
@@ -1367,6 +1573,16 @@
       <button
         type="button"
         class="btn btn--secondary btn--icon-label"
+        onclick={handleOpenTemplatePicker}
+        title="Otwórz duży ekran wyboru szablonu"
+      >
+        <LayoutGrid size={15} />
+        <span class="btn-label">Zmień szablon</span>
+      </button>
+
+      <button
+        type="button"
+        class="btn btn--secondary btn--icon-label"
         onclick={() => openSaveCurrentTemplateModal()}
         title="Zapisz obecny układ jako własny szablon"
       >
@@ -1377,12 +1593,12 @@
       <!-- Przyciski szuflad wysuwanych (tryb portretowy / tablet / telefon) -->
       <button
         type="button"
-        class={['btn btn--secondary drawer-trigger', mobileDrawer === 'templates' ? 'drawer-trigger--active' : ''].join(' ')}
-        onclick={() => (mobileDrawer = mobileDrawer === 'templates' ? 'none' : 'templates')}
-        title="Otwórz listę szablonów"
+        class={['btn btn--secondary drawer-trigger', mobileDrawer === 'blocks' ? 'drawer-trigger--active' : ''].join(' ')}
+        onclick={() => (mobileDrawer = mobileDrawer === 'blocks' ? 'none' : 'blocks')}
+        title="Otwórz bloki slajdu i zdjęcia"
       >
-        <LayoutGrid size={16} />
-        <span class="btn-label-sm">Szablony</span>
+        <LayoutTemplate size={16} />
+        <span class="btn-label-sm">Bloki</span>
       </button>
 
       <button
@@ -1443,18 +1659,18 @@
       ></button>
     {/if}
 
-    <!-- LEWY PANEL: SZABLONY / BLOKI PER SLAJD / ZDJĘCIA -->
+    <!-- LEWY PANEL: BLOKI PER SLAJD / ZDJĘCIA -->
     <aside
       class={[
         'sidebar sidebar--left',
         leftPanelCollapsed ? 'sidebar--collapsed' : '',
-        mobileDrawer === 'templates' ? 'sidebar--drawer-open' : '',
+        mobileDrawer === 'blocks' ? 'sidebar--drawer-open' : '',
       ]
         .filter(Boolean)
         .join(' ')}
     >
       <div class="drawer-header">
-        <span>Szablony, bloki i zdjęcia</span>
+        <span>Bloki i zdjęcia</span>
         <button
           type="button"
           class="icon-btn"
@@ -1465,17 +1681,7 @@
         </button>
       </div>
 
-      <div class="left-tabs" role="tablist" aria-label="Sekcje lewego panelu">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={leftTab === 'templates'}
-          class={leftTab === 'templates' ? 'active' : ''}
-          onclick={() => (leftTab = 'templates')}
-        >
-          <LayoutGrid size={13} />
-          <span>Szablony</span>
-        </button>
+      <div class="left-tabs left-tabs--2" role="tablist" aria-label="Sekcje lewego panelu">
         <button
           type="button"
           role="tab"
@@ -1484,7 +1690,7 @@
           onclick={() => (leftTab = 'blocks')}
         >
           <LayoutTemplate size={13} />
-          <span>Bloki</span>
+          <span>Bloki slajdu</span>
         </button>
         <button
           type="button"
@@ -1498,239 +1704,7 @@
         </button>
       </div>
 
-      {#if leftTab === 'templates'}
-        <!-- MOJE SZABLONY -->
-        <section class="panel-section panel-section--custom">
-          <div class="section-head">
-            <h2>Moje szablony</h2>
-            <div class="mini-icon-actions">
-              <button
-                type="button"
-                class="icon-btn icon-btn--xs"
-                onclick={() => importJsonInputEl?.click()}
-                title="Importuj szablony z pliku JSON"
-              >
-                <FileUp size={13} />
-              </button>
-              <button
-                type="button"
-                class="icon-btn icon-btn--xs"
-                onclick={handleExportCustomTemplates}
-                disabled={customTemplates.length === 0}
-                title="Eksportuj własne szablony do JSON (kopia zapasowa)"
-              >
-                <FileDown size={13} />
-              </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            class="btn btn--soft-accent btn--full btn--sm"
-            onclick={() => openSaveCurrentTemplateModal()}
-          >
-            <BookmarkPlus size={14} />
-            <span>Zapisz obecny układ</span>
-          </button>
-
-          {#if customTemplates.length > 0}
-            <div class="template-grid" style="margin-top: 9px;">
-              {#each customTemplates as tpl (tpl.id)}
-                <div class="custom-tpl-wrap">
-                  <button
-                    type="button"
-                    class={['template-card template-card--full', tpl.id === activeTemplate.id ? 'template-card--active' : ''].join(' ')}
-                    onclick={() => handleSelectTemplate(tpl)}
-                    title={tpl.description}
-                  >
-                    <TemplateThumb template={tpl} active={tpl.id === activeTemplate.id} />
-                    <div class="template-card__meta">
-                      <span class="template-card__name">{tpl.name}</span>
-                      <span class="template-card__info">
-                        {tpl.slots.length} {tpl.slots.length === 1 ? 'ramka' : tpl.slots.length < 5 ? 'ramki' : 'ramek'}{tpl.tilesX > 1 ? ` · ${tpl.tilesX} sl.` : ''}
-                      </span>
-                    </div>
-                  </button>
-                  <div class="custom-tpl-actions">
-                    <button
-                      type="button"
-                      class="custom-tpl-btn"
-                      onclick={() => openRenameCustomTemplateModal(tpl)}
-                      title="Zmień nazwę"
-                      aria-label="Zmień nazwę {tpl.name}"
-                    >
-                      <Pencil size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      class="custom-tpl-btn custom-tpl-btn--danger"
-                      onclick={() => handleDeleteCustomTemplate(tpl)}
-                      title="Usuń szablon"
-                      aria-label="Usuń {tpl.name}"
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <p class="empty-hint" style="margin-top: 8px;">
-              Ułóż swój wymarzony kolaż i zapisz go tutaj — nie zniknie nawet po zamknięciu przeglądarki.
-            </p>
-          {/if}
-        </section>
-
-        <!-- GENERATOR SERII STORY / KARUZELI (do 20 kafelków) -->
-        <section class="panel-section panel-section--generator">
-          <div class="section-head">
-            <h2>Kreator serii (2–20)</h2>
-            <span class="badge-accent">{genTiles} slajdów</span>
-          </div>
-
-          <div class="gen-tiles-row">
-            {#each MULTI_TILE_PRESETS as count (count)}
-              <button
-                type="button"
-                class={['tile-count-pill', genTiles === count ? 'tile-count-pill--active' : ''].join(' ')}
-                onclick={() => (genTiles = count)}
-              >
-                {count}
-              </button>
-            {/each}
-          </div>
-
-          <div class="gen-row">
-            <select class="select-input" bind:value={genPattern} aria-label="Styl serii">
-              {#each CAROUSEL_PATTERNS as pat (pat.id)}
-                <option value={pat.id}>{pat.label}</option>
-              {/each}
-            </select>
-
-            <select class="select-input select-input--narrow" bind:value={genFormat} aria-label="Format serii">
-              <option value="ig-story">Story 9:16</option>
-              <option value="ig-4-5">Post 4:5</option>
-              <option value="ig-3-4">Pion 3:4</option>
-              <option value="ig-1-1">Kwadrat</option>
-            </select>
-          </div>
-
-          {#if genSupportsCustomSlots}
-            <div class="gen-slots-box">
-              <div class="gen-slots-box__head">
-                <span class="gen-slots-label">Miejsca na zdjęcia</span>
-                <div class="gen-slots-toggle">
-                  <button
-                    type="button"
-                    class={!genCustomSlots ? 'active' : ''}
-                    onclick={() => (genCustomSlots = false)}
-                  >
-                    Auto
-                  </button>
-                  <button
-                    type="button"
-                    class={genCustomSlots ? 'active' : ''}
-                    onclick={() => {
-                      if (!genCustomSlots) {
-                        genSlotCount = Math.max(genTiles, genSlotCount)
-                      }
-                      genCustomSlots = true
-                    }}
-                  >
-                    Własna
-                  </button>
-                </div>
-              </div>
-
-              {#if genCustomSlots}
-                <div class="gen-slots-stepper">
-                  <button
-                    type="button"
-                    class="stepper-btn"
-                    onclick={() => (genSlotCount = Math.max(1, genSlotCount - 1))}
-                    aria-label="Mniej miejsc na zdjęcia"
-                  >
-                    −
-                  </button>
-                  <input
-                    type="number"
-                    min={1}
-                    max={200}
-                    class="stepper-input"
-                    bind:value={genSlotCount}
-                    onblur={() => {
-                      if (!Number.isFinite(genSlotCount) || genSlotCount < 1) genSlotCount = 1
-                      if (genSlotCount > 200) genSlotCount = 200
-                      genSlotCount = Math.round(genSlotCount)
-                    }}
-                    aria-label="Liczba miejsc na zdjęcia"
-                  />
-                  <button
-                    type="button"
-                    class="stepper-btn"
-                    onclick={() => (genSlotCount = Math.min(200, genSlotCount + 1))}
-                    aria-label="Więcej miejsc na zdjęcia"
-                  >
-                    +
-                  </button>
-                  <span class="gen-slots-avg">~{genAvgPerTile}/slajd</span>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          <button type="button" class="btn btn--primary btn--full btn--sm" onclick={applyGenerator}>
-            <Sparkles size={14} />
-            <span>
-              {#if genCustomSlots && genSupportsCustomSlots}
-                Utwórz układ ({genTiles} sl. · {genSlotCount} miejsc)
-              {:else}
-                Utwórz układ ({genTiles} kafelków)
-              {/if}
-            </span>
-          </button>
-        </section>
-
-        <section class="panel-section">
-          <div class="section-head">
-            <h2>Gotowe szablony</h2>
-            <span class="badge-soft">{filteredTemplates.length}</span>
-          </div>
-
-          <div class="category-tabs" role="tablist" aria-label="Kategorie szablonów">
-            {#each CATEGORIES as cat (cat.id)}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={category === cat.id}
-                class={['tab-pill', category === cat.id ? 'tab-pill--active' : ''].join(' ')}
-                onclick={() => (category = cat.id)}
-              >
-                {cat.label}
-              </button>
-            {/each}
-          </div>
-
-          <div class="template-grid">
-            {#each filteredTemplates as tpl (tpl.id)}
-              <button
-                type="button"
-                class={['template-card', tpl.id === activeTemplate.id ? 'template-card--active' : ''].join(' ')}
-                onclick={() => handleSelectTemplate(tpl)}
-                title={tpl.description}
-              >
-                <TemplateThumb template={tpl} active={tpl.id === activeTemplate.id} />
-                <div class="template-card__meta">
-                  <span class="template-card__name">{tpl.name}</span>
-                  <span class="template-card__info">
-                    {tpl.slots.length} {tpl.slots.length === 1 ? 'zdjęcie' : tpl.slots.length < 5 ? 'zdjęcia' : 'zdjęć'}{tpl.tilesX > 1 ? ` · ${tpl.tilesX} sl.` : ''}
-                  </span>
-                </div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {:else if leftTab === 'blocks'}
+      {#if leftTab === 'blocks'}
         <!-- MODUŁOWE UKŁADY PER SLAJD -->
         <section class="panel-section panel-section--generator">
           <div class="section-head">
@@ -1774,14 +1748,46 @@
             </button>
             <button
               type="button"
-              class="btn btn--secondary btn--xs btn--danger-text"
-              onclick={handleRemoveActiveSlide}
-              disabled={activeTemplate.tilesX <= 1}
+              class="btn btn--secondary btn--xs"
+              onclick={handleDuplicateActiveSlide}
+              disabled={activeTemplate.tilesX >= 20}
+              title="Powiel obecny slajd jako kolejny"
             >
-              <Trash2 size={13} />
-              <span>Usuń #{activeTileIndex + 1}</span>
+              <Copy size={13} />
+              <span>Duplikuj #{activeTileIndex + 1}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn--secondary btn--xs"
+              onclick={() => handleSwapSlideWith(-1)}
+              disabled={activeTileIndex <= 0}
+              title="Przesuń ten slajd w lewo"
+            >
+              <ChevronLeft size={13} />
+              <span>W lewo</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn--secondary btn--xs"
+              onclick={() => handleSwapSlideWith(1)}
+              disabled={activeTileIndex >= activeTemplate.tilesX - 1}
+              title="Przesuń ten slajd w prawo"
+            >
+              <span>W prawo</span>
+              <ChevronRight size={13} />
             </button>
           </div>
+          {#if activeTemplate.tilesX > 1}
+            <button
+              type="button"
+              class="btn btn--secondary btn--xs btn--danger-text btn--full"
+              style="margin-top: 6px;"
+              onclick={handleRemoveActiveSlide}
+            >
+              <Trash2 size={13} />
+              <span>Usuń slajd #{activeTileIndex + 1}</span>
+            </button>
+          {/if}
 
           <div class="segmented" style="margin-top: 9px;">
             <button
@@ -2016,48 +2022,24 @@
         {#if editorMode === 'edit'}
           {#if selectedSlot}
             <div class="slot-controls">
+              <span class="toolbar-context-label">
+                {selectedSlot.polaroid ? 'Polaroid' : 'Ramka'}
+              </span>
+
               <button
                 type="button"
-                class={['btn-chip', selectedSlot.polaroid ? 'btn-chip--active' : ''].join(' ')}
+                class="btn-chip mobile-only-chip"
                 onclick={() => {
-                  pushHistory()
-                  handleUpdateSlot(selectedSlot!.id, {
-                    polaroid: !selectedSlot!.polaroid,
-                    noGap: !selectedSlot!.polaroid ? true : undefined,
-                  })
+                  rightTab = 'style'
+                  styleScope = 'slot'
+                  mobileDrawer = 'options'
                 }}
-                title="Zamień kafelek na polaroida i z powrotem"
               >
-                <Frame size={14} />
-                <span>Polaroid</span>
+                <SlidersHorizontal size={13} />
+                <span>Opcje</span>
               </button>
 
-              <div class="control-inline control-inline--rot">
-                <RotateCw size={14} />
-                <input
-                  type="range"
-                  min={-45}
-                  max={45}
-                  step={0.5}
-                  value={selectedSlot.rotation ?? 0}
-                  oninput={(e) =>
-                    handleUpdateSlot(selectedSlot!.id, {
-                      rotation: Number((e.currentTarget as HTMLInputElement).value),
-                    })}
-                  aria-label="Obrót kafelka"
-                />
-                <button
-                  type="button"
-                  class="control-inline__reset"
-                  onclick={() => {
-                    pushHistory()
-                    handleUpdateSlot(selectedSlot!.id, { rotation: 0 })
-                  }}
-                  title="Wyprostuj (0°)"
-                >
-                  {selectedSlot.rotation ?? 0}°
-                </button>
-              </div>
+              <div class="toolbar-divider"></div>
 
               <button
                 type="button"
@@ -2079,7 +2061,7 @@
                 type="button"
                 class="icon-btn icon-btn--xs"
                 onclick={() => handleDuplicateSlot(selectedSlot!.id)}
-                title="Duplikuj kafelek"
+                title="Duplikuj ramkę"
               >
                 <Copy size={15} />
               </button>
@@ -2087,7 +2069,7 @@
                 type="button"
                 class="icon-btn icon-btn--xs icon-btn--danger"
                 onclick={() => handleDeleteSlot(selectedSlot!.id)}
-                title="Usuń ten kafelek"
+                title="Usuń ramkę"
               >
                 <Trash2 size={15} />
               </button>
@@ -2259,26 +2241,19 @@
               <Type size={14} />
               Napis
             </span>
-            <input
-              type="text"
-              class="toolbar-text-input"
-              value={selectedText.text}
-              oninput={(e) =>
-                handleUpdateText(selectedText!.id, {
-                  text: (e.currentTarget as HTMLInputElement).value,
-                })}
-              placeholder="Wpisz tekst..."
-            />
+            <span class="toolbar-edit-hint desktop-only-hint">
+              Edycja po prawej w zakładce Napisy
+            </span>
             <button
               type="button"
-              class="icon-btn icon-btn--xs"
+              class="btn-chip mobile-only-chip"
               onclick={() => {
                 rightTab = 'text'
                 mobileDrawer = 'options'
               }}
-              title="Czcionka, kolor i rozmiar"
             >
-              <SlidersHorizontal size={15} />
+              <SlidersHorizontal size={13} />
+              <span>Edytuj</span>
             </button>
             <button
               type="button"
@@ -2409,6 +2384,258 @@
       </div>
 
       {#if rightTab === 'style'}
+        <div class="scope-switcher-wrap">
+          <div class="segmented">
+            <button
+              type="button"
+              class={styleScope === 'collage' ? 'active' : ''}
+              onclick={() => (styleScope = 'collage')}
+            >
+              Cały kolaż
+            </button>
+            <button
+              type="button"
+              class={styleScope === 'slot' ? 'active' : ''}
+              onclick={() => (styleScope = 'slot')}
+            >
+              Wybrane zdjęcie{selectedSlot ? ' •' : ''}
+            </button>
+          </div>
+        </div>
+
+        {#if styleScope === 'slot'}
+          {#if selectedSlot}
+            {@const hasSlotOverrides =
+              selectedSlot.radiusOverride !== undefined ||
+              selectedSlot.paddingOverride !== undefined ||
+              selectedSlot.photoFilterOverride !== undefined}
+            <section class="panel-section">
+              <div class="section-head">
+                <h2>Wybrana ramka</h2>
+                {#if hasSlotOverrides}
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onclick={() => resetSlotStyleOverrides(selectedSlot!.id)}
+                  >
+                    Resetuj
+                  </button>
+                {/if}
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Styl ramki</span>
+                <div class="segmented">
+                  <button
+                    type="button"
+                    class={!selectedSlot.polaroid ? 'active' : ''}
+                    onclick={() => {
+                      pushHistory()
+                      handleUpdateSlot(selectedSlot!.id, { polaroid: false, noGap: undefined })
+                    }}
+                  >
+                    Klasyczna
+                  </button>
+                  <button
+                    type="button"
+                    class={selectedSlot.polaroid ? 'active' : ''}
+                    onclick={() => {
+                      pushHistory()
+                      const fitted = fitSlotToPolaroidRatio(
+                        { ...selectedSlot!, polaroid: true, noGap: true, lockAspect: true },
+                        activeTemplate.tilesX,
+                        formatId,
+                      )
+                      handleUpdateSlot(selectedSlot!.id, fitted)
+                    }}
+                  >
+                    Polaroid
+                  </button>
+                </div>
+              </div>
+
+              {#if selectedSlot.polaroid}
+                <div class="field-group">
+                  <label for="slot-caption-input" class="field-label">Podpis polaroida</label>
+                  <input
+                    id="slot-caption-input"
+                    type="text"
+                    class="select-input"
+                    value={selectedSlot.caption ?? ''}
+                    oninput={(e) =>
+                      handleUpdateSlot(selectedSlot!.id, {
+                        caption: (e.currentTarget as HTMLInputElement).value,
+                      })}
+                    placeholder="Np. Rzym, lipiec 2026"
+                    maxlength={40}
+                  />
+                  <select
+                    class="select-input"
+                    style="margin-top: 6px; font-family: {selectedSlot.captionFont ?? FONT_OPTIONS[0].family};"
+                    value={selectedSlot.captionFont ?? FONT_OPTIONS[0].family}
+                    onchange={(e) =>
+                      handleUpdateSlot(selectedSlot!.id, {
+                        captionFont: (e.currentTarget as HTMLSelectElement).value,
+                      })}
+                    aria-label="Czcionka podpisu polaroida"
+                  >
+                    {#each FONT_OPTIONS as font (font.id)}
+                      <option value={font.family} style="font-family: {font.family};">
+                        {font.label}
+                      </option>
+                    {/each}
+                  </select>
+                </div>
+              {/if}
+
+              <div class="field-group">
+                <div class="field-label-row">
+                  <span class="field-label">Proporcje</span>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onclick={() => {
+                      pushHistory()
+                      handleUpdateSlot(selectedSlot!.id, { lockAspect: !selectedSlot!.lockAspect })
+                    }}
+                  >
+                    {selectedSlot.lockAspect ? 'Zablokowane' : 'Swobodne'}
+                  </button>
+                </div>
+                <div class="filter-chips">
+                  {#each [
+                    [5, 6, 'Polaroid 5:6'],
+                    [1, 1, '1:1'],
+                    [4, 5, '4:5'],
+                    [3, 4, '3:4'],
+                    [4, 3, '4:3'],
+                    [9, 16, '9:16'],
+                  ] as [rw, rh, label] (label)}
+                    <button
+                      type="button"
+                      class="tab-pill"
+                      onclick={() => applySlotAspectRatio(selectedSlot!, rw, rh)}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label for="slider-slot-rot" class="field-label">Obrót ramki</label>
+                  <button
+                    type="button"
+                    class="control-inline__reset"
+                    onclick={() => {
+                      pushHistory()
+                      handleUpdateSlot(selectedSlot!.id, { rotation: 0 })
+                    }}
+                  >
+                    {selectedSlot.rotation ?? 0}°
+                  </button>
+                </div>
+                <input
+                  id="slider-slot-rot"
+                  type="range"
+                  min={-45}
+                  max={45}
+                  step={0.5}
+                  value={selectedSlot.rotation ?? 0}
+                  oninput={(e) =>
+                    handleUpdateSlot(selectedSlot!.id, {
+                      rotation: Number((e.currentTarget as HTMLInputElement).value),
+                    })}
+                />
+              </div>
+            </section>
+
+            <section class="panel-section">
+              <div class="section-head">
+                <h2>Nadpisz styl tego zdjęcia</h2>
+              </div>
+
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label for="slider-slot-radius" class="field-label">Zaokrąglenie rogów</label>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onclick={() => handleUpdateSlot(selectedSlot!.id, { radiusOverride: undefined })}
+                  >
+                    {selectedSlot.radiusOverride !== undefined ? `${selectedSlot.radiusOverride} px (reset)` : `Jak kolaż (${style.radius} px)`}
+                  </button>
+                </div>
+                <input
+                  id="slider-slot-radius"
+                  type="range"
+                  min={0}
+                  max={64}
+                  step={2}
+                  value={selectedSlot.radiusOverride ?? style.radius}
+                  oninput={(e) =>
+                    handleUpdateSlot(selectedSlot!.id, {
+                      radiusOverride: Number((e.currentTarget as HTMLInputElement).value),
+                    })}
+                />
+              </div>
+
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label for="slider-slot-pad" class="field-label">Wewnętrzny margines</label>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onclick={() => handleUpdateSlot(selectedSlot!.id, { paddingOverride: undefined })}
+                  >
+                    {selectedSlot.paddingOverride !== undefined ? `${selectedSlot.paddingOverride} px (reset)` : 'Domyślny'}
+                  </button>
+                </div>
+                <input
+                  id="slider-slot-pad"
+                  type="range"
+                  min={0}
+                  max={48}
+                  step={2}
+                  value={selectedSlot.paddingOverride ?? (selectedSlot.polaroid ? 24 : 0)}
+                  oninput={(e) =>
+                    handleUpdateSlot(selectedSlot!.id, {
+                      paddingOverride: Number((e.currentTarget as HTMLInputElement).value),
+                    })}
+                />
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Filtr tylko dla tego zdjęcia</span>
+                <div class="filter-chips">
+                  <button
+                    type="button"
+                    class={['tab-pill', selectedSlot.photoFilterOverride === undefined ? 'tab-pill--active' : ''].join(' ')}
+                    onclick={() => handleUpdateSlot(selectedSlot!.id, { photoFilterOverride: undefined })}
+                  >
+                    Jak kolaż
+                  </button>
+                  {#each PHOTO_FILTERS as f (f.id)}
+                    <button
+                      type="button"
+                      class={['tab-pill', selectedSlot.photoFilterOverride === f.id ? 'tab-pill--active' : ''].join(' ')}
+                      onclick={() => handleUpdateSlot(selectedSlot!.id, { photoFilterOverride: f.id })}
+                    >
+                      {f.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </section>
+          {:else}
+            <section class="panel-section">
+              <p class="empty-hint" style="margin-top: 0;">
+                Kliknij dowolną ramkę na płótnie, żeby ustawić dla niej własne proporcje, margines, zaokrąglenie rogów lub filtr — bez zmiany reszty kolażu.
+              </p>
+            </section>
+          {/if}
+        {:else}
         <section class="panel-section">
           <div class="section-head">
             <h2>Rozmiar na Instagrama</h2>
@@ -2419,7 +2646,7 @@
               <button
                 type="button"
                 class={['format-item', fmt.id === formatId ? 'format-item--active' : ''].join(' ')}
-                onclick={() => (formatId = fmt.id)}
+                onclick={() => handleChangeFormat(fmt.id)}
               >
                 <div class="format-item__top">
                   <span class="format-item__label">{fmt.label}</span>
@@ -2444,9 +2671,9 @@
                   type="button"
                   title={s.label}
                   aria-label={s.label}
-                  class={['swatch', style.background.toLowerCase() === s.color.toLowerCase() ? 'swatch--active' : ''].join(' ')}
+                  class={['swatch', !style.bgGradientId && style.background.toLowerCase() === s.color.toLowerCase() ? 'swatch--active' : ''].join(' ')}
                   style="background-color: {s.color};"
-                  onclick={() => (style = { ...style, background: s.color })}
+                  onclick={() => (style = { ...style, background: s.color, bgGradientId: undefined })}
                 ></button>
               {/each}
               <label class="swatch swatch--picker" title="Własny kolor">
@@ -2454,9 +2681,53 @@
                   type="color"
                   value={style.background}
                   oninput={(e) =>
-                    (style = { ...style, background: (e.currentTarget as HTMLInputElement).value })}
+                    (style = {
+                      ...style,
+                      background: (e.currentTarget as HTMLInputElement).value,
+                      bgGradientId: undefined,
+                    })}
                 />
               </label>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Gradienty</span>
+            <div class="swatches">
+              {#each BG_GRADIENTS as grad (grad.id)}
+                <button
+                  type="button"
+                  title={grad.label}
+                  aria-label={grad.label}
+                  class={['swatch', style.bgGradientId === grad.id ? 'swatch--active' : ''].join(' ')}
+                  style="background: {grad.css};"
+                  onclick={() =>
+                    (style = {
+                      ...style,
+                      bgGradientId: style.bgGradientId === grad.id ? undefined : grad.id,
+                    })}
+                ></button>
+              {/each}
+            </div>
+          </div>
+
+          <label class="toggle-row" style="margin-bottom: 12px;">
+            <input type="checkbox" bind:checked={style.paperTexture} />
+            <span>Delikatna faktura papieru</span>
+          </label>
+
+          <div class="field-group">
+            <span class="field-label">Klimat zdjęć (filtr)</span>
+            <div class="filter-chips">
+              {#each PHOTO_FILTERS as f (f.id)}
+                <button
+                  type="button"
+                  class={['tab-pill', (style.photoFilter ?? 'none') === f.id ? 'tab-pill--active' : ''].join(' ')}
+                  onclick={() => (style = { ...style, photoFilter: f.id })}
+                >
+                  {f.label}
+                </button>
+              {/each}
             </div>
           </div>
 
@@ -2491,6 +2762,7 @@
             </label>
           {/if}
         </section>
+        {/if}
       {:else if rightTab === 'text'}
         <section class="panel-section">
           <button type="button" class="btn btn--primary btn--full btn--sm" onclick={handleAddText}>
@@ -2790,6 +3062,7 @@
       {/if}
     </aside>
   </div>
+  {/if}
 
   {#if pendingConfirm}
     <ConfirmActionModal

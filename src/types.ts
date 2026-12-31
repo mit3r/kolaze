@@ -16,9 +16,12 @@ export type CarouselPatternId =
   | 'editorial'
   | 'polaroid-spaced'
   | 'polaroid-overlap'
+  | 'scrapbook'
   | 'story-mix'
   | 'panorama'
   | 'blank'
+
+export type PhotoFilterId = 'none' | 'warm-analog' | 'bw' | 'faded' | 'vivid' | 'cool'
 
 export type EditorMode = 'photos' | 'edit' | 'overview'
 
@@ -37,6 +40,16 @@ export interface CollageSlot {
   polaroid?: boolean
   /** Disable inner gap inset for intentional overlapping frames */
   noGap?: boolean
+  /** Lock aspect ratio while resizing in Edit mode */
+  lockAspect?: boolean
+  /** Optional handwritten caption rendered in the bottom border of a polaroid */
+  caption?: string
+  /** Optional font family override for the polaroid caption */
+  captionFont?: string
+  /** Optional per-slot style overrides (fall back to global CanvasStyle when undefined) */
+  radiusOverride?: number
+  paddingOverride?: number
+  photoFilterOverride?: PhotoFilterId
 }
 
 export interface TextItem {
@@ -104,7 +117,10 @@ export interface ProjectDraft {
   template: CollageTemplate
   formatId: FormatId
   texts: TextItem[]
-  style: Pick<CanvasStyle, 'background' | 'margin' | 'gap' | 'radius' | 'showSeams'>
+  style: Pick<
+    CanvasStyle,
+    'background' | 'bgGradientId' | 'paperTexture' | 'photoFilter' | 'margin' | 'gap' | 'radius' | 'showSeams'
+  >
 }
 
 export interface HistorySnapshot {
@@ -138,6 +154,12 @@ export interface SlotTransform {
 
 export interface CanvasStyle {
   background: string
+  /** Optional gradient preset id (overrides solid background when set) */
+  bgGradientId?: string
+  /** Optional subtle paper grain texture overlay */
+  paperTexture?: boolean
+  /** Global photo filter preset */
+  photoFilter?: PhotoFilterId
   /** Outer margin in px at 1080px reference tile width */
   margin: number
   /** Gap between slots in px at 1080px reference tile width */
