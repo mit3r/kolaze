@@ -26,18 +26,150 @@ const gridSlots = (cols: number, rows: number, prefix = 's'): CollageSlot[] => {
 }
 
 /**
+ * Oblicza estetyczny podział `count` zdjęć na jednym kafelku (slajdzie).
+ * Dla pionowych formatów (np. Story 9:16) preferuje mniej kolumn i więcej wierszy.
+ */
+function pickTileGrid(count: number, formatId: FormatId): { cols: number; rows: number } {
+  const isTall = formatId === 'ig-story' || formatId === 'ig-4-5' || formatId === 'ig-3-4'
+  if (count <= 1) return { cols: 1, rows: 1 }
+  if (count === 2) return { cols: 1, rows: 2 }
+  if (count === 3) return isTall ? { cols: 1, rows: 3 } : { cols: 2, rows: 2 }
+  if (count === 4) return { cols: 2, rows: 2 }
+  if (count === 5) return isTall ? { cols: 2, rows: 3 } : { cols: 3, rows: 2 }
+  if (count === 6) return isTall ? { cols: 2, rows: 3 } : { cols: 3, rows: 2 }
+  if (count === 7) return isTall ? { cols: 2, rows: 4 } : { cols: 3, rows: 3 }
+  if (count === 8) return isTall ? { cols: 2, rows: 4 } : { cols: 4, rows: 2 }
+  if (count === 9) return { cols: 3, rows: 3 }
+  const cols = isTall ? Math.ceil(Math.sqrt(count * 0.72)) : Math.ceil(Math.sqrt(count * 1.15))
+  const rows = Math.ceil(count / cols)
+  return { cols, rows }
+}
+
+function buildSlotsForTile(
+  tileIndex: number,
+  tW: number,
+  count: number,
+  patternId: CarouselPatternId,
+  formatId: FormatId,
+  nextId: () => string,
+): CollageSlot[] {
+  if (count <= 0) return []
+  const base = tileIndex * tW
+  const result: CollageSlot[] = []
+
+  if (count === 1) {
+    if (patternId === 'polaroid-spaced' || patternId === 'polaroid-overlap') {
+      const tilt = tileIndex % 2 === 0 ? -1.8 : 1.6
+      const yOffset = tileIndex % 2 === 0 ? 0.13 : 0.17
+      const h = formatId === 'ig-story' ? 0.66 : 0.74
+      result.push({
+        id: nextId(),
+        x: base + tW * 0.1,
+        y: yOffset,
+        w: tW * 0.8,
+        h,
+        rotation: patternId === 'polaroid-overlap' ? tilt * 1.6 : tilt,
+        polaroid: true,
+        noGap: true,
+        zIndex: 1,
+      })
+    } else {
+      result.push({
+        id: nextId(),
+        x: base + tW * 0.06,
+        y: 0.06,
+        w: tW * 0.88,
+        h: 0.88,
+      })
+    }
+    return result
+  }
+
+  const isPolaroid = patternId === 'polaroid-spaced' || patternId === 'polaroid-overlap'
+  const isOverlap = patternId === 'polaroid-overlap'
+
+  if (isPolaroid) {
+    const { cols, rows } = pickTileGrid(count, formatId)
+    const padX = isOverlap ? 0.05 : 0.07
+    const padY = isOverlap ? 0.04 : 0.05
+    const availW = 1 - padX * 2
+    const availH = 1 - padY * 2
+    const gapX = isOverlap ? 0.01 : Math.min(0.05, 0.1 / cols)
+    const gapY = isOverlap ? -0.025 : Math.min(0.035, 0.09 / rows)
+    const cellH = (availH - gapY * (rows - 1)) / rows
+
+    let placed = 0
+    for (let r = 0; r < rows && placed < count; r++) {
+      const remaining = count - placed
+      const itemsInRow = r === rows - 1 ? remaining : Math.min(cols, remaining)
+      const cellW = (availW - gapX * (itemsInRow - 1)) / itemsInRow
+      for (let c = 0; c < itemsInRow; c++) {
+        const tiltBase = ((tileIndex + r + c) % 2 === 0 ? -1 : 1) * (isOverlap ? 3.2 : 1.6)
+        const jitterX = isOverlap ? ((placed % 2 === 0 ? -1 : 1) * 0.018) : 0
+        const jitterY = isOverlap ? ((c % 2 === 0 ? -1 : 1) * 0.012) : 0
+        result.push({
+          id: nextId(),
+          x: Math.max(0.005, base + tW * Math.max(0.02, Math.min(0.98 - cellW, padX + c * (cellW + gapX) + jitterX))),
+          y: Math.max(0.015, Math.min(0.985 - cellH, padY + r * (cellH + gapY) + jitterY)),
+          w: tW * cellW,
+          h: cellH,
+          rotation: tiltBase,
+          polaroid: true,
+          noGap: true,
+          zIndex: isOverlap ? (placed % 4) + 1 : 1,
+        })
+        placed++
+      }
+    }
+    return result
+  }
+
+  // Klasyczny i magazynowy: zbalansowana siatka bez pustych dziur w ostatnim wierszu
+  if (count === 3 && formatId === 'ig-story' && tileIndex % 2 === 1) {
+    // Rytmiczna wariacja: 1 większe u góry + 2 mniejsze na dole
+    result.push({ id: nextId(), x: base + tW * 0.06, y: 0.05, w: tW * 0.88, h: 0.56 })
+    result.push({ id: nextId(), x: base + tW * 0.06, y: 0.61, w: tW * 0.44, h: 0.34 })
+    result.push({ id: nextId(), x: base + tW * 0.5, y: 0.61, w: tW * 0.44, h: 0.34 })
+    return result
+  }
+
+  const { cols, rows } = pickTileGrid(count, formatId)
+  const padX = 0.06
+  const padY = 0.05
+  const availW = 1 - padX * 2
+  const availH = 1 - padY * 2
+  const cellH = availH / rows
+
+  let placed = 0
+  for (let r = 0; r < rows && placed < count; r++) {
+    const remaining = count - placed
+    const itemsInRow = r === rows - 1 ? remaining : Math.min(cols, remaining)
+    const cellW = availW / itemsInRow
+    for (let c = 0; c < itemsInRow; c++) {
+      result.push({
+        id: nextId(),
+        x: base + tW * (padX + c * cellW),
+        y: padY + r * cellH,
+        w: tW * cellW,
+        h: cellH,
+      })
+      placed++
+    }
+  }
+
+  return result
+}
+
+/**
  * Generator dynamicznych karuzel i serii Instagram Story (od 2 do 20 kafelków).
- * Wspiera 5 stylów:
- * - 'editorial': płynny magazyn, zdjęcia przechodzą przez krawędzie kafelków
- * - 'polaroid-spaced': luźne polaroidy BEZ nakładania się (z odstępami!)
- * - 'polaroid-overlap': scrapbook z lekko nakładającymi się polaroidami
- * - 'story-mix': rytmiczna seria 1 kafelka = 1 kompozycja Story (idealna na 10, 15, 20 slajdów!)
- * - 'panorama': jedno bardzo szerokie zdjęcie rozciągnięte przez wszystkie kafelki
+ * Opcjonalny parametr `targetSlots` pozwala wybrać dokładną liczbę miejsc na zdjęcia
+ * niezależnie od liczby kafelków (np. 20 slajdów Story i 45 lub 60 miejsc na zdjęcia).
  */
 export function buildMultiTileTemplate(
   tilesX: number,
   patternId: CarouselPatternId = 'editorial',
   formatId: FormatId = tilesX >= 10 ? 'ig-story' : 'ig-4-5',
+  targetSlots?: number,
 ): CollageTemplate {
   const clampedTiles = Math.max(2, Math.min(20, Math.round(tilesX)))
   const slots: CollageSlot[] = []
@@ -75,6 +207,58 @@ export function buildMultiTileTemplate(
       isDynamic: true,
       patternId,
       defaults: { margin: 0, gap: 0, radius: 0, background: '#FFFFFF' },
+    }
+  }
+
+  // Jeśli użytkownik podał własną liczbę miejsc na zdjęcia, rozkładamy ją równomiernie po wszystkich slajdach
+  if (typeof targetSlots === 'number' && Number.isFinite(targetSlots) && targetSlots > 0) {
+    const clampedSlots = Math.max(1, Math.min(200, Math.round(targetSlots)))
+    const baseCount = Math.floor(clampedSlots / clampedTiles)
+    const remainder = clampedSlots % clampedTiles
+
+    for (let i = 0; i < clampedTiles; i++) {
+      const countForTile = baseCount + (i < remainder ? 1 : 0)
+      slots.push(...buildSlotsForTile(i, tW, countForTile, patternId, formatId, nextId))
+    }
+
+    const patternDefaults: Record<
+      Exclude<CarouselPatternId, 'blank' | 'panorama'>,
+      { label: string; category: 'story' | 'carousel'; defaults: CollageTemplate['defaults'] }
+    > = {
+      'story-mix': {
+        label: 'Seria Story',
+        category: 'story',
+        defaults: { margin: 0, gap: 12, radius: 10, background: '#FAF7F2' },
+      },
+      editorial: {
+        label: 'Karuzela',
+        category: formatId === 'ig-story' ? 'story' : 'carousel',
+        defaults: { margin: 0, gap: 12, radius: 8, background: '#FAF7F2' },
+      },
+      'polaroid-spaced': {
+        label: 'Polaroidy luźne',
+        category: formatId === 'ig-story' ? 'story' : 'carousel',
+        defaults: { margin: 0, gap: 0, radius: 4, background: '#F3EDE4' },
+      },
+      'polaroid-overlap': {
+        label: 'Scrapbook',
+        category: formatId === 'ig-story' ? 'story' : 'carousel',
+        defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
+      },
+    }
+
+    const meta = patternDefaults[patternId]
+    return {
+      id: `gen-${clampedTiles}-${patternId}-${formatId}-s${clampedSlots}`,
+      name: `${meta.label} · ${clampedTiles} sl. (${clampedSlots} zdj.)`,
+      category: meta.category,
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `${clampedTiles} slajdów · ${clampedSlots} miejsc na zdjęcia.`,
+      slots,
+      isDynamic: true,
+      patternId,
+      defaults: meta.defaults,
     }
   }
 

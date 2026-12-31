@@ -30,6 +30,8 @@
     selectedSlotId: string | null
     selectedTextId: string | null
     swapSourceSlotId: string | null
+    layoutLocked?: boolean
+    activeTileIndex?: number
     focusTileRequest?: { index: number; nonce: number } | null
     onChangeMode: (mode: EditorMode) => void
     onSelectSlot: (slotId: string) => void
@@ -40,6 +42,8 @@
     onUpdateTransform: (slotId: string, partial: Partial<SlotTransform>) => void
     onUpdateSlot: (slotId: string, partial: Partial<CollageSlot>) => void
     onUpdateText: (textId: string, partial: Partial<TextItem>) => void
+    onDragStart?: () => void
+    onVisibleTileChange?: (tileIndex: number) => void
   }
 
   let {
@@ -53,6 +57,8 @@
     selectedSlotId,
     selectedTextId,
     swapSourceSlotId,
+    layoutLocked = false,
+    activeTileIndex = 0,
     focusTileRequest = null,
     onChangeMode,
     onSelectSlot,
@@ -63,9 +69,12 @@
     onUpdateTransform,
     onUpdateSlot,
     onUpdateText,
+    onDragStart,
+    onVisibleTileChange,
   }: Props = $props()
 
   interface PhotoDragState {
+    pointerId: number
     slotId: string
     startX: number
     startY: number
@@ -73,9 +82,11 @@
     startPanY: number
     maxOffsetX: number
     maxOffsetY: number
+    moved: boolean
   }
 
   interface FrameDragState {
+    pointerId: number
     slotId: string
     kind: 'move' | 'resize' | 'rotate'
     startX: number
@@ -88,14 +99,17 @@
     centerX: number
     centerY: number
     startAngle: number
+    moved: boolean
   }
 
   interface TextDragState {
+    pointerId: number
     textId: string
     startX: number
     startY: number
     origX: number
     origY: number
+    moved: boolean
   }
 
   let outerEl: HTMLDivElement | undefined = $state()
@@ -106,6 +120,8 @@
   let textDrag: TextDragState | null = $state(null)
   let dragOverSlotId: string | null = $state(null)
   let isDraggingFileOverStage = $state(false)
+  let suppressNextClick = false
+  let lastReportedTile = -1
 
   $effect(() => {
     const el = outerEl
@@ -144,6 +160,19 @@
   const stageH = $derived(Math.round(refH * fitScale))
   const needsScroll = $derived(stageW > containerSize.width + 8)
 
+  const isDraggingAny = $derived(Boolean(photoDrag || frameDrag || textDrag))
+
+  function updateVisibleTileFromScroll() {
+    if (!outerEl || template.tilesX <= 1 || stageW <= 0) return
+    const tileDisplayW = stageW / template.tilesX
+    const center = outerEl.scrollLeft + outerEl.clientWidth / 2
+    const idx = Math.max(0, Math.min(template.tilesX - 1, Math.floor(center / tileDisplayW)))
+    if (idx !== lastReportedTile) {
+      lastReportedTile = idx
+      onVisibleTileChange?.(idx)
+    }
+  }
+
   $effect(() => {
     if (!focusTileRequest || !outerEl) return
     const tileDisplayW = stageW / template.tilesX
@@ -152,11 +181,111 @@
       focusTileRequest.index * tileDisplayW - outerEl.clientWidth / 2 + tileDisplayW / 2,
     )
     outerEl.scrollTo({ left: targetLeft, behavior: 'smooth' })
+    lastReportedTile = focusTileRequest.index
   })
 
   const sortedSlots = $derived(
     [...template.slots].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)),
   )
+
+  function handleWindowPointerMove(e: PointerEvent) {
+    if (photoDrag && e.pointerId === photoDrag.pointerId) {
+      e.preventDefault()
+      const dx = e.clientX - photoDrag.startX
+      const dy = e.clientY - photoDrag.startY
+      if (!photoDrag.moved && Math.hypot(dx, dy) > 3) {
+        photoDrag.moved = true
+        onDragStart?.()
+      }
+
+      const nextPanX =
+        photoDrag.maxOffsetX > 0.5
+          ? Math.max(-1, Math.min(1, photoDrag.startPanX + dx / photoDrag.maxOffsetX))
+          : 0
+      const nextPanY =
+        photoDrag.maxOffsetY > 0.5
+          ? Math.max(-1, Math.min(1, photoDrag.startPanY + dy / photoDrag.maxOffsetY))
+          : 0
+
+      onUpdateTransform(photoDrag.slotId, { panX: nextPanX, panY: nextPanY })
+      return
+    }
+
+    if (frameDrag && e.pointerId === frameDrag.pointerId) {
+      e.preventDefault()
+      if (stageW <= 0 || stageH <= 0) return
+
+      const rawDx = e.clientX - frameDrag.startX
+      const rawDy = e.clientY - frameDrag.startY
+      if (!frameDrag.moved && Math.hypot(rawDx, rawDy) > 3) {
+        frameDrag.moved = true
+        onDragStart?.()
+      }
+
+      const innerW = Math.max(10, stageW - style.margin * fitScale * 2)
+      const innerH = Math.max(10, stageH - style.margin * fitScale * 2)
+
+      if (frameDrag.kind === 'move') {
+        const dx = rawDx / innerW
+        const dy = rawDy / innerH
+        const nextX = Math.max(-0.02, Math.min(1.02 - frameDrag.origW, frameDrag.origX + dx))
+        const nextY = Math.max(-0.02, Math.min(1.02 - frameDrag.origH, frameDrag.origY + dy))
+        onUpdateSlot(frameDrag.slotId, { x: nextX, y: nextY })
+      } else if (frameDrag.kind === 'resize') {
+        const dw = rawDx / innerW
+        const dh = rawDy / innerH
+        const minW = Math.min(0.18, 0.25 / template.tilesX)
+        const nextW = Math.max(minW, Math.min(1 - frameDrag.origX, frameDrag.origW + dw))
+        const nextH = Math.max(0.08, Math.min(1 - frameDrag.origY, frameDrag.origH + dh))
+        onUpdateSlot(frameDrag.slotId, { w: nextW, h: nextH })
+      } else if (frameDrag.kind === 'rotate') {
+        const currentAngle =
+          (Math.atan2(e.clientY - frameDrag.centerY, e.clientX - frameDrag.centerX) * 180) / Math.PI
+        let nextRot = Math.round((frameDrag.origRot + (currentAngle - frameDrag.startAngle)) * 2) / 2
+        if (Math.abs(nextRot) < 1.5) nextRot = 0
+        nextRot = Math.max(-45, Math.min(45, nextRot))
+        onUpdateSlot(frameDrag.slotId, { rotation: nextRot })
+      }
+      return
+    }
+
+    if (textDrag && e.pointerId === textDrag.pointerId) {
+      e.preventDefault()
+      if (stageW <= 0 || stageH <= 0) return
+      const rawDx = e.clientX - textDrag.startX
+      const rawDy = e.clientY - textDrag.startY
+      if (!textDrag.moved && Math.hypot(rawDx, rawDy) > 3) {
+        textDrag.moved = true
+        onDragStart?.()
+      }
+      const dx = rawDx / stageW
+      const dy = rawDy / stageH
+      onUpdateText(textDrag.textId, {
+        x: Math.max(0.02, Math.min(0.98, textDrag.origX + dx)),
+        y: Math.max(0.02, Math.min(0.98, textDrag.origY + dy)),
+      })
+    }
+  }
+
+  function handleWindowPointerUp(e: PointerEvent) {
+    if (photoDrag && e.pointerId === photoDrag.pointerId) {
+      if (photoDrag.moved) suppressNextClick = true
+      photoDrag = null
+    }
+    if (frameDrag && e.pointerId === frameDrag.pointerId) {
+      if (frameDrag.moved) suppressNextClick = true
+      frameDrag = null
+    }
+    if (textDrag && e.pointerId === textDrag.pointerId) {
+      if (textDrag.moved) suppressNextClick = true
+      textDrag = null
+    }
+    if (suppressNextClick) {
+      window.setTimeout(() => {
+        suppressNextClick = false
+      }, 0)
+    }
+  }
 
   function handlePhotoPointerDown(
     e: PointerEvent,
@@ -166,7 +295,7 @@
     displayW: number,
     displayH: number,
   ) {
-    if (isLayoutEdit) return
+    if (isLayoutEdit || e.button !== 0) return
     const transform = slotTransforms[slotId]
     if (!transform || !photos[transform.photoId]) return
 
@@ -175,9 +304,9 @@
       return
     }
 
+    e.preventDefault()
     e.stopPropagation()
     onSelectSlot(slotId)
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 
     const { maxOffsetX, maxOffsetY } = computeCoverDrawMetrics(
       photoW,
@@ -188,6 +317,7 @@
     )
 
     photoDrag = {
+      pointerId: e.pointerId,
       slotId,
       startX: e.clientX,
       startY: e.clientY,
@@ -195,34 +325,19 @@
       startPanY: transform.panY,
       maxOffsetX,
       maxOffsetY,
+      moved: false,
     }
-  }
-
-  function handlePhotoPointerMove(e: PointerEvent) {
-    if (!photoDrag) return
-    const dx = e.clientX - photoDrag.startX
-    const dy = e.clientY - photoDrag.startY
-
-    const nextPanX =
-      photoDrag.maxOffsetX > 0.5
-        ? Math.max(-1, Math.min(1, photoDrag.startPanX + dx / photoDrag.maxOffsetX))
-        : 0
-    const nextPanY =
-      photoDrag.maxOffsetY > 0.5
-        ? Math.max(-1, Math.min(1, photoDrag.startPanY + dy / photoDrag.maxOffsetY))
-        : 0
-
-    onUpdateTransform(photoDrag.slotId, { panX: nextPanX, panY: nextPanY })
   }
 
   // ==================== EDYCJA KAFELKÓW (PRZESUWANIE / ZMIANA ROZMIARU / OBRÓT) ====================
   function startFrameMove(e: PointerEvent, slot: CollageSlot) {
-    if (!isLayoutEdit) return
+    if (!isLayoutEdit || layoutLocked || e.button !== 0) return
+    e.preventDefault()
     e.stopPropagation()
     onSelectSlot(slot.id)
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 
     frameDrag = {
+      pointerId: e.pointerId,
       slotId: slot.id,
       kind: 'move',
       startX: e.clientX,
@@ -235,16 +350,18 @@
       centerX: 0,
       centerY: 0,
       startAngle: 0,
+      moved: false,
     }
   }
 
   function startFrameResize(e: PointerEvent, slot: CollageSlot) {
+    if (layoutLocked || e.button !== 0) return
     e.stopPropagation()
     e.preventDefault()
     onSelectSlot(slot.id)
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 
     frameDrag = {
+      pointerId: e.pointerId,
       slotId: slot.id,
       kind: 'resize',
       startX: e.clientX,
@@ -257,14 +374,15 @@
       centerX: 0,
       centerY: 0,
       startAngle: 0,
+      moved: false,
     }
   }
 
   function startFrameRotate(e: PointerEvent, slot: CollageSlot, rect: { x: number; y: number; w: number; h: number }) {
+    if (layoutLocked || e.button !== 0) return
     e.stopPropagation()
     e.preventDefault()
     onSelectSlot(slot.id)
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 
     const stageBounds = stageEl?.getBoundingClientRect()
     const centerX = (stageBounds?.left ?? 0) + rect.x + rect.w / 2
@@ -272,6 +390,7 @@
     const startAngle = (Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180) / Math.PI
 
     frameDrag = {
+      pointerId: e.pointerId,
       slotId: slot.id,
       kind: 'rotate',
       startX: e.clientX,
@@ -284,59 +403,24 @@
       centerX,
       centerY,
       startAngle,
-    }
-  }
-
-  function handleFramePointerMove(e: PointerEvent) {
-    if (!frameDrag || stageW <= 0 || stageH <= 0) return
-
-    const innerW = Math.max(10, stageW - style.margin * fitScale * 2)
-    const innerH = Math.max(10, stageH - style.margin * fitScale * 2)
-
-    if (frameDrag.kind === 'move') {
-      const dx = (e.clientX - frameDrag.startX) / innerW
-      const dy = (e.clientY - frameDrag.startY) / innerH
-      const nextX = Math.max(-0.02, Math.min(1.02 - frameDrag.origW, frameDrag.origX + dx))
-      const nextY = Math.max(-0.02, Math.min(1.02 - frameDrag.origH, frameDrag.origY + dy))
-      onUpdateSlot(frameDrag.slotId, { x: nextX, y: nextY })
-    } else if (frameDrag.kind === 'resize') {
-      const dw = (e.clientX - frameDrag.startX) / innerW
-      const dh = (e.clientY - frameDrag.startY) / innerH
-      const minW = Math.min(0.18, 0.25 / template.tilesX)
-      const nextW = Math.max(minW, Math.min(1 - frameDrag.origX, frameDrag.origW + dw))
-      const nextH = Math.max(0.08, Math.min(1 - frameDrag.origY, frameDrag.origH + dh))
-      onUpdateSlot(frameDrag.slotId, { w: nextW, h: nextH })
-    } else if (frameDrag.kind === 'rotate') {
-      const currentAngle =
-        (Math.atan2(e.clientY - frameDrag.centerY, e.clientX - frameDrag.centerX) * 180) / Math.PI
-      let nextRot = Math.round((frameDrag.origRot + (currentAngle - frameDrag.startAngle)) * 2) / 2
-      if (Math.abs(nextRot) < 1.5) nextRot = 0
-      nextRot = Math.max(-45, Math.min(45, nextRot))
-      onUpdateSlot(frameDrag.slotId, { rotation: nextRot })
+      moved: false,
     }
   }
 
   function handleTextPointerDown(e: PointerEvent, item: TextItem) {
+    if (layoutLocked || e.button !== 0) return
+    e.preventDefault()
     e.stopPropagation()
     onSelectText(item.id)
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
     textDrag = {
+      pointerId: e.pointerId,
       textId: item.id,
       startX: e.clientX,
       startY: e.clientY,
       origX: item.x,
       origY: item.y,
+      moved: false,
     }
-  }
-
-  function handleTextPointerMove(e: PointerEvent) {
-    if (!textDrag || stageW <= 0 || stageH <= 0) return
-    const dx = (e.clientX - textDrag.startX) / stageW
-    const dy = (e.clientY - textDrag.startY) / stageH
-    onUpdateText(textDrag.textId, {
-      x: Math.max(0.02, Math.min(0.98, textDrag.origX + dx)),
-      y: Math.max(0.02, Math.min(0.98, textDrag.origY + dy)),
-    })
   }
 
   function handleWheel(e: WheelEvent, slotId: string) {
@@ -373,6 +457,12 @@
     if (files.length > 0) onDropFiles(files, slotId)
   }
 </script>
+
+<svelte:window
+  onpointermove={handleWindowPointerMove}
+  onpointerup={handleWindowPointerUp}
+  onpointercancel={handleWindowPointerUp}
+/>
 
 <div class="stage-wrapper">
   <!-- PRZEŁĄCZNIK 3 TRYBÓW: DODAWANIE ZDJĘĆ | EDYCJA | CAŁOŚĆ -->
@@ -416,11 +506,15 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     bind:this={outerEl}
-    class={['stage-shell', needsScroll ? 'stage-shell--scrollable' : ''].join(' ')}
+    class={['stage-shell', needsScroll ? 'stage-shell--scrollable' : '', isDraggingAny ? 'stage-shell--dragging' : ''].filter(Boolean).join(' ')}
+    onscroll={updateVisibleTileFromScroll}
     ondragover={handleStageDragOver}
     ondragleave={() => (isDraggingFileOverStage = false)}
     ondrop={handleStageDrop}
-    onclick={() => onDeselectAll()}
+    onclick={() => {
+      if (suppressNextClick) return
+      onDeselectAll()
+    }}
   >
     <div
       bind:this={stageEl}
@@ -485,6 +579,7 @@
           "
           onclick={(e) => {
             e.stopPropagation()
+            if (suppressNextClick) return
             if (isLayoutEdit) {
               onSelectSlot(slot.id)
               return
@@ -496,10 +591,7 @@
               onSelectSlot(slot.id)
             }
           }}
-          onpointerdown={isLayoutEdit ? (e) => startFrameMove(e, slot) : undefined}
-          onpointermove={isLayoutEdit ? handleFramePointerMove : undefined}
-          onpointerup={isLayoutEdit ? () => (frameDrag = null) : undefined}
-          onpointercancel={isLayoutEdit ? () => (frameDrag = null) : undefined}
+          onpointerdown={isLayoutEdit && !layoutLocked ? (e) => startFrameMove(e, slot) : undefined}
           ondragover={(e) => {
             if (e.dataTransfer?.types.includes('Files')) {
               e.preventDefault()
@@ -520,9 +612,6 @@
             onpointerdown={photo && !isLayoutEdit
               ? (e) => handlePhotoPointerDown(e, slot.id, photo.width, photo.height, photoW, photoH)
               : undefined}
-            onpointermove={photo && !isLayoutEdit ? handlePhotoPointerMove : undefined}
-            onpointerup={photo && !isLayoutEdit ? () => (photoDrag = null) : undefined}
-            onpointercancel={photo && !isLayoutEdit ? () => (photoDrag = null) : undefined}
           >
             {#if photo && transform && metrics}
               <img
@@ -556,16 +645,13 @@
           </div>
 
           <!-- UCHWYTY DO ZMIANY ROZMIARU I OBROTU W TRYBIE EDYCJA -->
-          {#if isLayoutEdit && isSelected}
+          {#if isLayoutEdit && isSelected && !layoutLocked}
             <button
               type="button"
               class="frame-handle frame-handle--rotate"
               title="Przeciągnij, aby obrócić kafelek"
               aria-label="Obróć kafelek"
               onpointerdown={(e) => startFrameRotate(e, slot, rect)}
-              onpointermove={handleFramePointerMove}
-              onpointerup={() => (frameDrag = null)}
-              onpointercancel={() => (frameDrag = null)}
             >
               <RotateCw size={12} />
             </button>
@@ -576,9 +662,6 @@
               title="Przeciągnij, aby zmienić rozmiar kafelka"
               aria-label="Zmień rozmiar kafelka"
               onpointerdown={(e) => startFrameResize(e, slot)}
-              onpointermove={handleFramePointerMove}
-              onpointerup={() => (frameDrag = null)}
-              onpointercancel={() => (frameDrag = null)}
             ></button>
           {/if}
         </div>
@@ -606,12 +689,10 @@
           "
           onclick={(e) => {
             e.stopPropagation()
+            if (suppressNextClick) return
             onSelectText(item.id)
           }}
-          onpointerdown={(e) => handleTextPointerDown(e, item)}
-          onpointermove={handleTextPointerMove}
-          onpointerup={() => (textDrag = null)}
-          onpointercancel={() => (textDrag = null)}
+          onpointerdown={!layoutLocked ? (e) => handleTextPointerDown(e, item) : undefined}
         >
           {item.text || 'Twój napis'}
         </div>
@@ -622,7 +703,7 @@
         <div class="seam-overlay" aria-hidden="true">
           {#each Array(template.tilesX) as _, i (i)}
             <div
-              class="seam-tile-label"
+              class={['seam-tile-label', i === activeTileIndex ? 'seam-tile-label--active' : ''].filter(Boolean).join(' ')}
               style="left: {(i / template.tilesX) * 100}%; width: {100 / template.tilesX}%;"
             >
               <span>{i + 1}</span>

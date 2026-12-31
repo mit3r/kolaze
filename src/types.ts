@@ -68,6 +68,10 @@ export interface CollageTemplate {
   texts?: TextItem[]
   /** Marks templates generated dynamically by the multi-tile builder */
   isDynamic?: boolean
+  /** Marks templates saved by the user in localStorage */
+  isCustom?: boolean
+  /** ISO date when a custom template was saved */
+  savedAt?: string
   patternId?: CarouselPatternId
   defaults?: {
     background?: string
@@ -75,6 +79,40 @@ export interface CollageTemplate {
     gap?: number
     radius?: number
   }
+}
+
+export interface TileLayoutPreset {
+  id: string
+  name: string
+  description: string
+  /** Normalized 0..1 coordinates inside a SINGLE slide/tile */
+  slots: Array<{
+    x: number
+    y: number
+    w: number
+    h: number
+    rotation?: number
+    zIndex?: number
+    polaroid?: boolean
+    noGap?: boolean
+  }>
+}
+
+export interface ProjectDraft {
+  version: 1
+  savedAt: string
+  template: CollageTemplate
+  formatId: FormatId
+  texts: TextItem[]
+  style: Pick<CanvasStyle, 'background' | 'margin' | 'gap' | 'radius' | 'showSeams'>
+}
+
+export interface HistorySnapshot {
+  template: CollageTemplate
+  formatId: FormatId
+  slotTransforms: Record<string, SlotTransform>
+  texts: TextItem[]
+  style: CanvasStyle
 }
 
 export interface PhotoAsset {
