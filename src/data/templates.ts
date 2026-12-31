@@ -1,4 +1,10 @@
-import type { CollageSlot, CollageTemplate } from '../types'
+import type {
+  CarouselPatternId,
+  CollageSlot,
+  CollageTemplate,
+  FormatId,
+  TextItem,
+} from '../types'
 
 const gridSlots = (cols: number, rows: number, prefix = 's'): CollageSlot[] => {
   const slots: CollageSlot[] = []
@@ -20,13 +26,373 @@ const gridSlots = (cols: number, rows: number, prefix = 's'): CollageSlot[] => {
 }
 
 /**
- * Biblioteka szablonów kolaży.
- * Każde pole (slot) używa współrzędnych znormalizowanych 0..1 względem CAŁEGO płótna.
- * Dla karuzel wielokafelkowych (tilesX > 1) zdjęcia mogą płynnie przechodzić przez granice kafelków.
- *
- * Aby dodać własne propozycje kolaży z folderu `propozycje-kolazy/`, wystarczy dopisać nowy obiekt poniżej.
+ * Generator dynamicznych karuzel i serii Instagram Story (od 2 do 20 kafelków).
+ * Wspiera 5 stylów:
+ * - 'editorial': płynny magazyn, zdjęcia przechodzą przez krawędzie kafelków
+ * - 'polaroid-spaced': luźne polaroidy BEZ nakładania się (z odstępami!)
+ * - 'polaroid-overlap': scrapbook z lekko nakładającymi się polaroidami
+ * - 'story-mix': rytmiczna seria 1 kafelka = 1 kompozycja Story (idealna na 10, 15, 20 slajdów!)
+ * - 'panorama': jedno bardzo szerokie zdjęcie rozciągnięte przez wszystkie kafelki
+ */
+export function buildMultiTileTemplate(
+  tilesX: number,
+  patternId: CarouselPatternId = 'editorial',
+  formatId: FormatId = tilesX >= 10 ? 'ig-story' : 'ig-4-5',
+): CollageTemplate {
+  const clampedTiles = Math.max(2, Math.min(20, Math.round(tilesX)))
+  const slots: CollageSlot[] = []
+  const texts: TextItem[] = []
+  const tW = 1 / clampedTiles
+  let idx = 1
+
+  const nextId = () => `dyn-${idx++}`
+
+  if (patternId === 'panorama') {
+    slots.push({ id: nextId(), x: 0, y: 0, w: 1, h: 1, noGap: true })
+    return {
+      id: `gen-${clampedTiles}-panorama-${formatId}`,
+      name: `Panorama · ${clampedTiles} kafelków`,
+      category: formatId === 'ig-story' ? 'story' : 'carousel',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Jedno szerokie zdjęcie płynnie rozdzielone na ${clampedTiles} slajdów.`,
+      slots,
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 0, radius: 0, background: '#FFFFFF' },
+    }
+  }
+
+  if (patternId === 'polaroid-spaced') {
+    // Bez nakładania: każdy kafelek ma 1 polaroid lub 2 ułożone luźno w pionie z bezpiecznym odstępem!
+    for (let i = 0; i < clampedTiles; i++) {
+      const base = i * tW
+      const tiltA = i % 2 === 0 ? -1.8 : 1.6
+      const tiltB = i % 2 === 0 ? 1.5 : -1.7
+
+      if (i % 3 === 1 && formatId === 'ig-story') {
+        // Dwa oddalone polaroidy jeden pod drugim na Story
+        slots.push({
+          id: nextId(),
+          x: base + tW * 0.14,
+          y: 0.06,
+          w: tW * 0.72,
+          h: 0.39,
+          rotation: tiltA,
+          polaroid: true,
+          noGap: true,
+          zIndex: 1,
+        })
+        slots.push({
+          id: nextId(),
+          x: base + tW * 0.14,
+          y: 0.54,
+          w: tW * 0.72,
+          h: 0.39,
+          rotation: tiltB,
+          polaroid: true,
+          noGap: true,
+          zIndex: 1,
+        })
+      } else {
+        const yOffset = i % 2 === 0 ? 0.13 : 0.17
+        const h = formatId === 'ig-story' ? 0.66 : 0.74
+        slots.push({
+          id: nextId(),
+          x: base + tW * 0.1,
+          y: yOffset,
+          w: tW * 0.8,
+          h,
+          rotation: tiltA,
+          polaroid: true,
+          noGap: true,
+          zIndex: 1,
+        })
+      }
+    }
+
+    return {
+      id: `gen-${clampedTiles}-polaroid-spaced-${formatId}`,
+      name: `Polaroidy luźne · ${clampedTiles}`,
+      category: formatId === 'ig-story' ? 'story' : 'carousel',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Luźno rozłożone polaroidy na ${clampedTiles} slajdach — bez nakładania się.`,
+      slots,
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 0, radius: 4, background: '#F3EDE4' },
+    }
+  }
+
+  if (patternId === 'polaroid-overlap') {
+    for (let i = 0; i < clampedTiles; i++) {
+      const base = i * tW
+      const isEven = i % 2 === 0
+      slots.push({
+        id: nextId(),
+        x: Math.max(0.01, base + tW * (isEven ? 0.08 : -0.06)),
+        y: isEven ? 0.09 : 0.24,
+        w: Math.min(tW * 0.92, 0.98 - Math.max(0.01, base + tW * (isEven ? 0.08 : -0.06))),
+        h: isEven ? 0.66 : 0.62,
+        rotation: isEven ? -3 : 3.2,
+        polaroid: true,
+        noGap: true,
+        zIndex: (i % 4) + 1,
+      })
+    }
+
+    return {
+      id: `gen-${clampedTiles}-polaroid-overlap-${formatId}`,
+      name: `Scrapbook · ${clampedTiles} slajdów`,
+      category: formatId === 'ig-story' ? 'story' : 'carousel',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Nakładające się polaroidy płynnie łączące ${clampedTiles} slajdów.`,
+      slots,
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
+    }
+  }
+
+  if (patternId === 'story-mix') {
+    // Rytmiczna seria Instagram Story — idealna na 10, 15, 20 kafelków!
+    for (let i = 0; i < clampedTiles; i++) {
+      const base = i * tW
+      const m = i % 5
+      if (m === 0) {
+        // Pełne zdjęcie hero
+        slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.06, w: tW * 0.88, h: 0.88 })
+      } else if (m === 1) {
+        // Góra + dół
+        slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.05, w: tW * 0.88, h: 0.43 })
+        slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.51, w: tW * 0.88, h: 0.44 })
+      } else if (m === 2) {
+        // Jedno zdjęcie z oddechem jak polaroid
+        slots.push({
+          id: nextId(),
+          x: base + tW * 0.11,
+          y: 0.15,
+          w: tW * 0.78,
+          h: 0.7,
+          rotation: -1.5,
+          polaroid: true,
+          noGap: true,
+          zIndex: 1,
+        })
+      } else if (m === 3) {
+        // Duże u góry + 2 mniejsze na dole
+        slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.05, w: tW * 0.88, h: 0.56 })
+        slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.63, w: tW * 0.43, h: 0.32 })
+        slots.push({ id: nextId(), x: base + tW * 0.51, y: 0.63, w: tW * 0.43, h: 0.32 })
+      } else {
+        // 3 klatki filmowe pionowo
+        slots.push({ id: nextId(), x: base + tW * 0.07, y: 0.05, w: tW * 0.86, h: 0.28 })
+        slots.push({ id: nextId(), x: base + tW * 0.07, y: 0.36, w: tW * 0.86, h: 0.28 })
+        slots.push({ id: nextId(), x: base + tW * 0.07, y: 0.67, w: tW * 0.86, h: 0.28 })
+      }
+    }
+
+    texts.push({
+      id: 'txt-story-intro',
+      text: 'Nasza historia',
+      x: tW * 0.5,
+      y: 0.84,
+      fontFamily: "'Caveat', cursive",
+      fontSize: 96,
+      color: '#FFFFFF',
+      rotation: -2,
+      align: 'center',
+    })
+
+    return {
+      id: `gen-${clampedTiles}-story-mix-${formatId}`,
+      name: `Seria Story · ${clampedTiles} kafelków`,
+      category: 'story',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Różnorodna seria ${clampedTiles} slajdów z gotowymi układami i napisem otwierającym.`,
+      slots,
+      texts,
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 14, radius: 10, background: '#FAF7F2' },
+    }
+  }
+
+  // Domyślny: 'editorial' — płynne zdjęcia przechodzące przez krawędzie kafelków
+  for (let i = 0; i < clampedTiles; i++) {
+    const base = i * tW
+    const m = i % 3
+    if (m === 0) {
+      slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.08, w: tW * 0.86, h: 0.84 })
+    } else if (m === 1) {
+      // Kadr przechodzący płynnie z kafelka i do i+1 (jeśli nie ostatni)
+      const bridgeW = i < clampedTiles - 1 ? tW * 1.18 : tW * 0.88
+      slots.push({ id: nextId(), x: base + tW * 0.04, y: 0.06, w: tW * 0.78, h: 0.44 })
+      slots.push({ id: nextId(), x: base + tW * 0.04, y: 0.53, w: bridgeW, h: 0.41 })
+    } else {
+      slots.push({ id: nextId(), x: base + tW * 0.06, y: 0.08, w: tW * 0.86, h: 0.41 })
+      slots.push({ id: nextId(), x: base + tW * 0.28, y: 0.53, w: tW * 0.64, h: 0.39 })
+    }
+  }
+
+  return {
+    id: `gen-${clampedTiles}-editorial-${formatId}`,
+    name: `Karuzela · ${clampedTiles} kafelków`,
+    category: formatId === 'ig-story' ? 'story' : 'carousel',
+    tilesX: clampedTiles,
+    defaultFormatId: formatId,
+    description: `Płynny układ magazynowy na ${clampedTiles} połączonych slajdów.`,
+    slots,
+    isDynamic: true,
+    patternId,
+    defaults: { margin: 0, gap: 16, radius: 8, background: '#FAF7F2' },
+  }
+}
+
+export const MULTI_TILE_PRESETS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20] as const
+
+export const CAROUSEL_PATTERNS: { id: CarouselPatternId; label: string }[] = [
+  { id: 'story-mix', label: 'Seria Story' },
+  { id: 'editorial', label: 'Magazyn' },
+  { id: 'polaroid-spaced', label: 'Polaroidy luźne' },
+  { id: 'polaroid-overlap', label: 'Polaroidy nakładane' },
+  { id: 'panorama', label: 'Panorama' },
+]
+
+/**
+ * Biblioteka gotowych szablonów kolaży.
+ * Współrzędne slotów i napisów są znormalizowane 0..1 względem CAŁEGO płótna.
  */
 export const COLLAGE_TEMPLATES: CollageTemplate[] = [
+  // =========================================================================
+  // GOTOWE SZABLONY Z NAPISAMI (pisane czcionki!)
+  // =========================================================================
+  {
+    id: 'text-memories-polaroid',
+    name: 'Wspomnienia (napis)',
+    category: 'text',
+    tilesX: 1,
+    defaultFormatId: 'ig-4-5',
+    description: 'Dwa luźne polaroidy z ręcznym napisem na środku.',
+    slots: [
+      { id: 's-1', x: 0.08, y: 0.06, w: 0.43, h: 0.48, rotation: -2, polaroid: true, noGap: true, zIndex: 1 },
+      { id: 's-2', x: 0.49, y: 0.36, w: 0.43, h: 0.48, rotation: 2.2, polaroid: true, noGap: true, zIndex: 1 },
+    ],
+    texts: [
+      {
+        id: 't-1',
+        text: 'Nasze chwile',
+        x: 0.5,
+        y: 0.91,
+        fontFamily: "'Caveat', cursive",
+        fontSize: 108,
+        color: '#6E4C3E',
+        rotation: -1.5,
+        align: 'center',
+      },
+    ],
+    defaults: { margin: 18, gap: 0, radius: 4, background: '#F6F0E8' },
+  },
+  {
+    id: 'text-summer-post',
+    name: 'Lato 2026 (napis)',
+    category: 'text',
+    tilesX: 1,
+    defaultFormatId: 'ig-4-5',
+    description: 'Pełny kadr z eleganckim pisanym tytułem i datą.',
+    slots: [{ id: 's-1', x: 0.06, y: 0.05, w: 0.88, h: 0.77 }],
+    texts: [
+      {
+        id: 't-1',
+        text: 'Lato 2026',
+        x: 0.5,
+        y: 0.89,
+        fontFamily: "'Dancing Script', cursive",
+        fontSize: 112,
+        color: '#221E1A',
+        rotation: 0,
+        align: 'center',
+      },
+      {
+        id: 't-2',
+        text: 'NAJLEPSZE WSPOMNIENIA',
+        x: 0.5,
+        y: 0.955,
+        fontFamily: "'Plus Jakarta Sans', sans-serif",
+        fontSize: 28,
+        color: '#8A7F73',
+        rotation: 0,
+        align: 'center',
+      },
+    ],
+    defaults: { margin: 16, gap: 0, radius: 12, background: '#FFFFFF' },
+  },
+  {
+    id: 'text-little-joys',
+    name: 'Małe radości (3)',
+    category: 'text',
+    tilesX: 1,
+    defaultFormatId: 'ig-4-5',
+    description: 'Trzy zdjęcia w delikatnych ramach i tytuł na górze.',
+    slots: [
+      { id: 's-1', x: 0.05, y: 0.19, w: 0.44, h: 0.38 },
+      { id: 's-2', x: 0.51, y: 0.19, w: 0.44, h: 0.38 },
+      { id: 's-3', x: 0.05, y: 0.59, w: 0.9, h: 0.36 },
+    ],
+    texts: [
+      {
+        id: 't-1',
+        text: 'Małe radości',
+        x: 0.5,
+        y: 0.105,
+        fontFamily: "'Pacifico', cursive",
+        fontSize: 82,
+        color: '#B85B43',
+        rotation: -1,
+        align: 'center',
+      },
+    ],
+    defaults: { margin: 18, gap: 14, radius: 14, background: '#FAF5EE' },
+  },
+  {
+    id: 'text-day-with-us-story',
+    name: 'Dzień z nami (Story)',
+    category: 'text',
+    tilesX: 1,
+    defaultFormatId: 'ig-story',
+    description: 'Gotowy szablon na Instagram Story z 3 zdjęciami i napisem.',
+    slots: [
+      { id: 's-1', x: 0.07, y: 0.16, w: 0.86, h: 0.25 },
+      { id: 's-2', x: 0.07, y: 0.43, w: 0.86, h: 0.25 },
+      { id: 's-3', x: 0.07, y: 0.7, w: 0.86, h: 0.24 },
+    ],
+    texts: [
+      {
+        id: 't-1',
+        text: 'Dzień z nami',
+        x: 0.5,
+        y: 0.095,
+        fontFamily: "'Caveat', cursive",
+        fontSize: 120,
+        color: '#221E1A',
+        rotation: -1.5,
+        align: 'center',
+      },
+    ],
+    defaults: { margin: 16, gap: 12, radius: 12, background: '#F6E8E4' },
+  },
+
+  // =========================================================================
+  // SERIE INSTAGRAM STORY (10, 15, 20 kafelków!)
+  // =========================================================================
+  buildMultiTileTemplate(10, 'story-mix', 'ig-story'),
+  buildMultiTileTemplate(15, 'story-mix', 'ig-story'),
+  buildMultiTileTemplate(20, 'story-mix', 'ig-story'),
+  buildMultiTileTemplate(10, 'polaroid-spaced', 'ig-story'),
+
   // =========================================================================
   // POJEDYNCZE POSTY (tilesX: 1)
   // =========================================================================
@@ -135,8 +501,38 @@ export const COLLAGE_TEMPLATES: CollageTemplate[] = [
   },
 
   // =========================================================================
-  // MAGAZYN / KREATYWNE (editorial, polaroid, klisza)
+  // MAGAZYN / KREATYWNE (editorial, polaroidy luźne & nakładane, klisza)
   // =========================================================================
+  {
+    id: 'quad-polaroid-spaced',
+    name: 'Polaroidy luźne (4)',
+    category: 'editorial',
+    tilesX: 1,
+    defaultFormatId: 'ig-4-5',
+    description: 'Cztery oddalone od siebie polaroidy — zero nakładania!',
+    slots: [
+      { id: 's-1', x: 0.04, y: 0.04, w: 0.42, h: 0.42, rotation: -1.8, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-2', x: 0.54, y: 0.05, w: 0.42, h: 0.42, rotation: 1.6, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-3', x: 0.05, y: 0.53, w: 0.42, h: 0.42, rotation: 1.4, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-4', x: 0.53, y: 0.52, w: 0.42, h: 0.42, rotation: -1.6, zIndex: 1, polaroid: true, noGap: true },
+    ],
+    defaults: { margin: 22, gap: 0, radius: 4, background: '#F3EDE4' },
+  },
+  {
+    id: 'quad-polaroid',
+    name: 'Polaroidy nakładane (4)',
+    category: 'editorial',
+    tilesX: 1,
+    defaultFormatId: 'ig-4-5',
+    description: 'Cztery pochylone odbitki w stylu scrapbook.',
+    slots: [
+      { id: 's-1', x: 0.04, y: 0.05, w: 0.47, h: 0.46, rotation: -5, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-2', x: 0.49, y: 0.06, w: 0.46, h: 0.44, rotation: 4, zIndex: 2, polaroid: true, noGap: true },
+      { id: 's-3', x: 0.06, y: 0.48, w: 0.46, h: 0.46, rotation: 3, zIndex: 3, polaroid: true, noGap: true },
+      { id: 's-4', x: 0.48, y: 0.49, w: 0.47, h: 0.45, rotation: -4, zIndex: 4, polaroid: true, noGap: true },
+    ],
+    defaults: { margin: 24, gap: 0, radius: 4, background: '#EFEAE2' },
+  },
   {
     id: 'duo-editorial',
     name: 'Asymetryczny duet',
@@ -194,21 +590,6 @@ export const COLLAGE_TEMPLATES: CollageTemplate[] = [
     defaults: { margin: 24, gap: 16, radius: 16, background: '#FFFFFF' },
   },
   {
-    id: 'quad-polaroid',
-    name: 'Polaroidy (4)',
-    category: 'editorial',
-    tilesX: 1,
-    defaultFormatId: 'ig-4-5',
-    description: 'Cztery lekko pochylone odbitki z białą ramką polaroida.',
-    slots: [
-      { id: 's-1', x: 0.04, y: 0.05, w: 0.47, h: 0.46, rotation: -5, zIndex: 1, polaroid: true, noGap: true },
-      { id: 's-2', x: 0.49, y: 0.06, w: 0.46, h: 0.44, rotation: 4, zIndex: 2, polaroid: true, noGap: true },
-      { id: 's-3', x: 0.06, y: 0.48, w: 0.46, h: 0.46, rotation: 3, zIndex: 3, polaroid: true, noGap: true },
-      { id: 's-4', x: 0.48, y: 0.49, w: 0.47, h: 0.45, rotation: -4, zIndex: 4, polaroid: true, noGap: true },
-    ],
-    defaults: { margin: 24, gap: 0, radius: 4, background: '#EFEAE2' },
-  },
-  {
     id: 'five-editorial',
     name: 'Magazyn 5',
     category: 'editorial',
@@ -226,7 +607,7 @@ export const COLLAGE_TEMPLATES: CollageTemplate[] = [
   },
 
   // =========================================================================
-  // KARUZELA NA INSTAGRAMA (tilesX: 2–5, automatycznie dzielona na kafelki!)
+  // KARUZELA NA INSTAGRAMA (2–5 kafelków + wariant luźnych polaroidów)
   // =========================================================================
   {
     id: 'carousel-2-panorama',
@@ -268,6 +649,36 @@ export const COLLAGE_TEMPLATES: CollageTemplate[] = [
     defaults: { margin: 0, gap: 18, radius: 10, background: '#FAF7F2' },
   },
   {
+    id: 'carousel-3-polaroid-spaced',
+    name: 'Polaroidy luźne · 3',
+    category: 'carousel',
+    tilesX: 3,
+    defaultFormatId: 'ig-4-5',
+    description: 'Trzy oddalone polaroidy bez nakładania się na 3 kafelkach.',
+    slots: [
+      { id: 's-1', x: 0.035, y: 0.12, w: 0.26, h: 0.75, rotation: -1.6, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-2', x: 0.37, y: 0.15, w: 0.26, h: 0.74, rotation: 1.5, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-3', x: 0.705, y: 0.11, w: 0.26, h: 0.75, rotation: -1.4, zIndex: 1, polaroid: true, noGap: true },
+    ],
+    defaults: { margin: 0, gap: 0, radius: 4, background: '#F3EDE4' },
+  },
+  {
+    id: 'carousel-3-scrapbook',
+    name: 'Scrapbook · 3 kafelki',
+    category: 'carousel',
+    tilesX: 3,
+    defaultFormatId: 'ig-4-5',
+    description: '5 polaroidów przechodzących między 3 kafelkami IG.',
+    slots: [
+      { id: 's-1', x: 0.03, y: 0.08, w: 0.23, h: 0.78, rotation: -3, zIndex: 1, polaroid: true, noGap: true },
+      { id: 's-2', x: 0.23, y: 0.12, w: 0.19, h: 0.54, rotation: 4, zIndex: 3, polaroid: true, noGap: true },
+      { id: 's-3', x: 0.39, y: 0.28, w: 0.22, h: 0.64, rotation: -2, zIndex: 2, polaroid: true, noGap: true },
+      { id: 's-4', x: 0.58, y: 0.07, w: 0.21, h: 0.58, rotation: 3, zIndex: 4, polaroid: true, noGap: true },
+      { id: 's-5', x: 0.76, y: 0.22, w: 0.21, h: 0.68, rotation: -3, zIndex: 1, polaroid: true, noGap: true },
+    ],
+    defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
+  },
+  {
     id: 'carousel-3-mosaic',
     name: 'Mozaika · 3 kafelki',
     category: 'carousel',
@@ -283,22 +694,6 @@ export const COLLAGE_TEMPLATES: CollageTemplate[] = [
       { id: 's-6', x: 0.72, y: 0, w: 0.28, h: 1 },
     ],
     defaults: { margin: 16, gap: 16, radius: 0, background: '#FFFFFF' },
-  },
-  {
-    id: 'carousel-3-scrapbook',
-    name: 'Scrapbook · 3 kafelki',
-    category: 'carousel',
-    tilesX: 3,
-    defaultFormatId: 'ig-4-5',
-    description: '5 polaroidów i zdjęć przechodzących między 3 kafelkami IG.',
-    slots: [
-      { id: 's-1', x: 0.03, y: 0.08, w: 0.23, h: 0.78, rotation: -3, zIndex: 1, polaroid: true, noGap: true },
-      { id: 's-2', x: 0.23, y: 0.12, w: 0.19, h: 0.54, rotation: 4, zIndex: 3, polaroid: true, noGap: true },
-      { id: 's-3', x: 0.39, y: 0.28, w: 0.22, h: 0.64, rotation: -2, zIndex: 2, polaroid: true, noGap: true },
-      { id: 's-4', x: 0.58, y: 0.07, w: 0.21, h: 0.58, rotation: 3, zIndex: 4, polaroid: true, noGap: true },
-      { id: 's-5', x: 0.76, y: 0.22, w: 0.21, h: 0.68, rotation: -3, zIndex: 1, polaroid: true, noGap: true },
-    ],
-    defaults: { margin: 0, gap: 0, radius: 4, background: '#EFEAE2' },
   },
   {
     id: 'carousel-4-lookbook',

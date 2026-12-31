@@ -10,7 +10,14 @@ export interface FormatSpec {
   note: string
 }
 
-export type TemplateCategory = 'all' | 'single' | 'carousel' | 'editorial'
+export type TemplateCategory = 'all' | 'single' | 'carousel' | 'story' | 'editorial' | 'text'
+
+export type CarouselPatternId =
+  | 'editorial'
+  | 'polaroid-spaced'
+  | 'polaroid-overlap'
+  | 'story-mix'
+  | 'panorama'
 
 export interface CollageSlot {
   id: string
@@ -29,15 +36,36 @@ export interface CollageSlot {
   noGap?: boolean
 }
 
+export interface TextItem {
+  id: string
+  text: string
+  /** Normalized 0..1 coordinates across the full collage canvas */
+  x: number
+  y: number
+  fontFamily: string
+  /** Font size in px at 1080px reference tile width */
+  fontSize: number
+  color: string
+  rotation: number
+  align: 'left' | 'center' | 'right'
+  /** Optional subtle rounded background pill behind text */
+  bgColor?: string
+}
+
 export interface CollageTemplate {
   id: string
   name: string
   category: Exclude<TemplateCategory, 'all'>
-  /** Number of horizontal Instagram slides/tiles (1 for standard post, 2-5 for carousel) */
+  /** Number of horizontal Instagram slides/tiles (1 for standard post, 2-20 for carousel/story) */
   tilesX: number
   defaultFormatId: FormatId
   description: string
   slots: CollageSlot[]
+  /** Optional pre-designed editable captions */
+  texts?: TextItem[]
+  /** Marks templates generated dynamically by the multi-tile builder */
+  isDynamic?: boolean
+  patternId?: CarouselPatternId
   defaults?: {
     background?: string
     margin?: number
@@ -88,4 +116,11 @@ export interface ComputedRect {
   y: number
   w: number
   h: number
+}
+
+export interface FontOption {
+  id: string
+  label: string
+  family: string
+  sample: string
 }

@@ -1,17 +1,24 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import {
+    AlignCenter,
+    AlignLeft,
+    AlignRight,
     ArrowLeftRight,
     Download,
     FlipHorizontal2,
     FolderArchive,
     ImagePlus,
     Layers,
+    LayoutGrid,
+    Plus,
     RefreshCw,
     RotateCw,
     ShieldCheck,
+    SlidersHorizontal,
     Sparkles,
     Trash2,
+    Type,
     Upload,
     X,
     ZoomIn,
@@ -19,15 +26,23 @@
   import CarouselPreview from './components/CarouselPreview.svelte'
   import CollageEditor from './components/CollageEditor.svelte'
   import TemplateThumb from './components/TemplateThumb.svelte'
+  import { FONT_OPTIONS, TEXT_COLOR_SWATCHES } from './data/fonts'
   import { FORMAT_LIST, INSTAGRAM_FORMATS } from './data/formats'
-  import { COLLAGE_TEMPLATES } from './data/templates'
+  import {
+    buildMultiTileTemplate,
+    CAROUSEL_PATTERNS,
+    COLLAGE_TEMPLATES,
+    MULTI_TILE_PRESETS,
+  } from './data/templates'
   import type {
     CanvasStyle,
+    CarouselPatternId,
     CollageTemplate,
     FormatId,
     PhotoAsset,
     SlotTransform,
     TemplateCategory,
+    TextItem,
   } from './types'
   import {
     exportFullCollage,
@@ -39,7 +54,7 @@
   const BG_SWATCHES = [
     { color: '#FFFFFF', label: 'Biały' },
     { color: '#FAF7F2', label: 'Kremowy' },
-    { color: '#EFEAE2', label: 'Piaskowy' },
+    { color: '#F3EDE4', label: 'Piaskowy' },
     { color: '#E8DFD7', label: 'Beżowy' },
     { color: '#F6E8E4', label: 'Pudrowy róż' },
     { color: '#DDE4DF', label: 'Szałwiowy' },
@@ -47,11 +62,20 @@
     { color: '#000000', label: 'Czarny' },
   ]
 
+  const TEXT_BG_PRESETS = [
+    { value: '', label: 'Brak' },
+    { value: 'rgba(255,255,255,0.88)', label: 'Białe' },
+    { value: 'rgba(250,247,242,0.9)', label: 'Krem' },
+    { value: 'rgba(34,30,26,0.72)', label: 'Ciemne' },
+  ]
+
   const CATEGORIES: { id: TemplateCategory; label: string }[] = [
     { id: 'all', label: 'Wszystkie' },
-    { id: 'carousel', label: 'Karuzela IG' },
-    { id: 'single', label: 'Pojedyncze' },
+    { id: 'story', label: 'Story (10–20)' },
+    { id: 'carousel', label: 'Karuzela' },
+    { id: 'text', label: 'Z napisem' },
     { id: 'editorial', label: 'Magazyn' },
+    { id: 'single', label: 'Pojedyncze' },
   ]
 
   function createDefaultTransform(photoId: string): SlotTransform {
@@ -66,21 +90,40 @@
   }
 
   let category = $state<TemplateCategory>('all')
-  let templateId = $state('carousel-3-story')
-  let formatId = $state<FormatId>('ig-4-5')
+  let activeTemplate = $state<CollageTemplate>(
+    COLLAGE_TEMPLATES.find((t) => t.id === 'text-memories-polaroid') ?? COLLAGE_TEMPLATES[0],
+  )
+  let formatId = $state<FormatId>(activeTemplate.defaultFormatId)
   let photos = $state<Record<string, PhotoAsset>>({})
   let photoOrder = $state<string[]>([])
   let slotTransforms = $state<Record<string, SlotTransform>>({})
+  let texts = $state<TextItem[]>(
+    activeTemplate.texts ? activeTemplate.texts.map((t) => ({ ...t })) : [],
+  )
+
   let selectedSlotId = $state<string | null>(null)
+  let selectedTextId = $state<string | null>(null)
   let swapSourceSlotId = $state<string | null>(null)
+  let focusTileRequest = $state<{ index: number; nonce: number } | null>(null)
+
+  // Generator dynamicznych karuzel / serii Story (2–20 kafelków)
+  let genTiles = $state<number>(10)
+  let genPattern = $state<CarouselPatternId>('story-mix')
+  let genFormat = $state<FormatId>('ig-story')
+
+  // Prawy panel: zakładki + wysuwane szuflady w trybie portretowym
+  let rightTab = $state<'style' | 'text' | 'export'>('style')
+  let mobileDrawer = $state<'none' | 'templates' | 'options'>('none')
+
   let isExporting = $state(false)
+  let exportProgress = $state<string | null>(null)
   let toast = $state<string | null>(null)
 
   let style = $state<CanvasStyle>({
-    background: '#FAF7F2',
-    margin: 0,
-    gap: 18,
-    radius: 10,
+    background: activeTemplate.defaults?.background ?? '#F6F0E8',
+    margin: activeTemplate.defaults?.margin ?? 18,
+    gap: activeTemplate.defaults?.gap ?? 0,
+    radius: activeTemplate.defaults?.radius ?? 4,
     showSeams: true,
     outputFormat: 'png',
     jpegQuality: 0.92,
@@ -90,6 +133,7 @@
   let fileInputEl: HTMLInputElement | undefined = $state()
   let pendingTargetSlotId: string | null = null
   let toastTimer: number | undefined
+  let textCounter = 100
 
   onDestroy(() => {
     if (toastTimer) window.clearTimeout(toastTimer)
@@ -104,9 +148,6 @@
     }, 2800)
   }
 
-  const activeTemplate = $derived(
-    COLLAGE_TEMPLATES.find((t) => t.id === templateId) ?? COLLAGE_TEMPLATES[0],
-  )
   const activeFormat = $derived(INSTAGRAM_FORMATS[formatId])
   const filteredTemplates = $derived(
     category === 'all'
@@ -118,14 +159,17 @@
   )
   const selectedTransform = $derived(selectedSlotId ? slotTransforms[selectedSlotId] : undefined)
   const selectedPhoto = $derived(selectedTransform ? photos[selectedTransform.photoId] : undefined)
+  const selectedText = $derived(selectedTextId ? texts.find((t) => t.id === selectedTextId) : undefined)
   const finalWidth = $derived(activeFormat.width * activeTemplate.tilesX * style.exportScale)
   const finalHeight = $derived(activeFormat.height * style.exportScale)
 
-  function handleSelectTemplate(nextTemplate: CollageTemplate) {
-    templateId = nextTemplate.id
+  function handleSelectTemplate(nextTemplate: CollageTemplate, closeDrawer = true) {
+    activeTemplate = nextTemplate
     formatId = nextTemplate.defaultFormatId
     selectedSlotId = null
+    selectedTextId = null
     swapSourceSlotId = null
+    texts = nextTemplate.texts ? nextTemplate.texts.map((t) => ({ ...t })) : []
 
     if (nextTemplate.defaults) {
       style = {
@@ -150,6 +194,16 @@
       }
     })
     slotTransforms = nextTransforms
+
+    if (closeDrawer && mobileDrawer === 'templates') {
+      mobileDrawer = 'none'
+    }
+  }
+
+  function applyGenerator() {
+    const generated = buildMultiTileTemplate(genTiles, genPattern, genFormat)
+    handleSelectTemplate(generated, true)
+    showToast(`Utworzono: ${generated.name}`)
   }
 
   async function handleFilesSelected(files: File[], targetSlotId?: string) {
@@ -175,6 +229,7 @@
         const first = remaining.shift()!
         nextTransforms[targetSlotId] = createDefaultTransform(first.id)
         selectedSlotId = targetSlotId
+        selectedTextId = null
       }
 
       if (remaining.length > 0) {
@@ -203,6 +258,7 @@
   }
 
   function handleSelectSlot(slotId: string) {
+    selectedTextId = null
     if (swapSourceSlotId && swapSourceSlotId !== slotId) {
       const next = { ...slotTransforms }
       const a = next[swapSourceSlotId]
@@ -218,6 +274,48 @@
       return
     }
     selectedSlotId = slotId
+  }
+
+  function handleSelectText(textId: string) {
+    selectedSlotId = null
+    swapSourceSlotId = null
+    selectedTextId = textId
+    rightTab = 'text'
+  }
+
+  function handleDeselectAll() {
+    selectedSlotId = null
+    selectedTextId = null
+  }
+
+  function handleAddText() {
+    const id = `txt-${Date.now()}-${textCounter++}`
+    const defaultX = activeTemplate.tilesX > 1 ? 0.5 / activeTemplate.tilesX : 0.5
+    const nextItem: TextItem = {
+      id,
+      text: 'Nasze chwile',
+      x: defaultX,
+      y: 0.5,
+      fontFamily: FONT_OPTIONS[0].family,
+      fontSize: 96,
+      color: style.background.toLowerCase() === '#262320' || style.background === '#000000' ? '#FFFFFF' : '#221E1A',
+      rotation: -1.5,
+      align: 'center',
+    }
+    texts = [...texts, nextItem]
+    selectedTextId = id
+    selectedSlotId = null
+    rightTab = 'text'
+    showToast('Dodano napis — przeciągnij go w dowolne miejsce')
+  }
+
+  function handleUpdateText(textId: string, partial: Partial<TextItem>) {
+    texts = texts.map((item) => (item.id === textId ? { ...item, ...partial } : item))
+  }
+
+  function handleDeleteText(textId: string) {
+    texts = texts.filter((item) => item.id !== textId)
+    if (selectedTextId === textId) selectedTextId = null
   }
 
   function handleUpdateTransform(slotId: string, partial: Partial<SlotTransform>) {
@@ -241,6 +339,7 @@
       [target]: createDefaultTransform(photoId),
     }
     selectedSlotId = target
+    selectedTextId = null
     swapSourceSlotId = null
   }
 
@@ -288,10 +387,15 @@
     slotTransforms = nextTransforms
   }
 
+  function handleJumpToTile(tileIndex: number) {
+    focusTileRequest = { index: tileIndex, nonce: Date.now() }
+  }
+
   async function handleExportFull() {
     isExporting = true
+    exportProgress = null
     try {
-      await exportFullCollage(activeTemplate, activeFormat, style, slotTransforms, photos)
+      await exportFullCollage(activeTemplate, activeFormat, style, slotTransforms, photos, texts)
       showToast('Pobrano gotowy plik!')
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Błąd podczas eksportu.')
@@ -302,20 +406,40 @@
 
   async function handleExportZip() {
     isExporting = true
+    exportProgress = `0/${activeTemplate.tilesX}`
     try {
-      await exportTilesAsZip(activeTemplate, activeFormat, style, slotTransforms, photos)
+      await exportTilesAsZip(
+        activeTemplate,
+        activeFormat,
+        style,
+        slotTransforms,
+        photos,
+        texts,
+        (cur, tot) => {
+          exportProgress = `${cur}/${tot}`
+        },
+      )
       showToast(`Pobrano paczkę ZIP (${activeTemplate.tilesX} kafelków)!`)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Błąd podczas tworzenia ZIP.')
     } finally {
       isExporting = false
+      exportProgress = null
     }
   }
 
   async function handleExportTile(tileIndex: number) {
     isExporting = true
     try {
-      await exportSingleTile(activeTemplate, activeFormat, style, slotTransforms, photos, tileIndex)
+      await exportSingleTile(
+        activeTemplate,
+        activeFormat,
+        style,
+        slotTransforms,
+        photos,
+        texts,
+        tileIndex,
+      )
       showToast(`Pobrano kafelek ${tileIndex + 1}`)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Błąd podczas eksportu.')
@@ -346,12 +470,12 @@
       <div class="brand-mark" aria-hidden="true">
         <Layers size={18} />
       </div>
-      <div>
+      <div class="brand-copy">
         <h1 class="brand-title">Kolażownia</h1>
         <p class="brand-subtitle">
           {activeTemplate.name} ·
           {#if activeTemplate.tilesX > 1}
-            {activeTemplate.tilesX} kafelki ({finalWidth}×{finalHeight} px)
+            {activeTemplate.tilesX} kafelków ({finalWidth}×{finalHeight} px)
           {:else}
             {finalWidth}×{finalHeight} px
           {/if}
@@ -360,9 +484,30 @@
     </div>
 
     <div class="topbar__actions">
-      <button type="button" class="btn btn--secondary" onclick={() => openFilePicker()}>
+      <!-- Przyciski szuflad wysuwanych z prawej strony (tryb portretowy / tablet / telefon) -->
+      <button
+        type="button"
+        class={['btn btn--secondary drawer-trigger', mobileDrawer === 'templates' ? 'drawer-trigger--active' : ''].join(' ')}
+        onclick={() => (mobileDrawer = mobileDrawer === 'templates' ? 'none' : 'templates')}
+        title="Otwórz listę szablonów"
+      >
+        <LayoutGrid size={16} />
+        <span class="btn-label-sm">Szablony</span>
+      </button>
+
+      <button
+        type="button"
+        class={['btn btn--secondary drawer-trigger', mobileDrawer === 'options' ? 'drawer-trigger--active' : ''].join(' ')}
+        onclick={() => (mobileDrawer = mobileDrawer === 'options' ? 'none' : 'options')}
+        title="Otwórz opcje i napisy"
+      >
+        <SlidersHorizontal size={16} />
+        <span class="btn-label-sm">Opcje</span>
+      </button>
+
+      <button type="button" class="btn btn--secondary btn--upload" onclick={() => openFilePicker()}>
         <Upload size={16} />
-        <span>Dodaj zdjęcia</span>
+        <span class="btn-label">Dodaj zdjęcia</span>
       </button>
 
       {#if activeTemplate.tilesX > 1}
@@ -373,7 +518,13 @@
           disabled={isExporting}
         >
           <FolderArchive size={16} />
-          <span>{isExporting ? 'Generowanie…' : `Pobierz kafelki (${activeTemplate.tilesX} ZIP)`}</span>
+          <span class="btn-label">
+            {#if isExporting}
+              Pakowanie {exportProgress ?? '…'}
+            {:else}
+              Pobierz ({activeTemplate.tilesX} ZIP)
+            {/if}
+          </span>
         </button>
       {:else}
         <button
@@ -383,7 +534,9 @@
           disabled={isExporting}
         >
           <Download size={16} />
-          <span>{isExporting ? 'Generowanie…' : `Pobierz ${style.outputFormat.toUpperCase()}`}</span>
+          <span class="btn-label">
+            {isExporting ? 'Generowanie…' : `Pobierz ${style.outputFormat.toUpperCase()}`}
+          </span>
         </button>
       {/if}
     </div>
@@ -391,11 +544,75 @@
 
   <!-- GŁÓWNY UKŁAD -->
   <div class="workspace">
-    <!-- LEWY PANEL: SZABLONY I ZDJĘCIA -->
-    <aside class="sidebar sidebar--left">
+    <!-- PRZYCIEMNIENIE TŁA DLA SZUFLADY W TRYBIE PORTRETOWYM -->
+    {#if mobileDrawer !== 'none'}
+      <button
+        type="button"
+        class="drawer-backdrop"
+        aria-label="Zamknij panel"
+        onclick={() => (mobileDrawer = 'none')}
+      ></button>
+    {/if}
+
+    <!-- LEWY PANEL: SZABLONY, GENERATOR 2–20 KAFELKÓW I ZDJĘCIA -->
+    <aside
+      class={['sidebar sidebar--left', mobileDrawer === 'templates' ? 'sidebar--drawer-open' : ''].join(' ')}
+    >
+      <div class="drawer-header">
+        <span>Szablony i zdjęcia</span>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => (mobileDrawer = 'none')}
+          aria-label="Zamknij"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      <!-- GENERATOR SERII STORY / KARUZELI (do 20 kafelków!) -->
+      <section class="panel-section panel-section--generator">
+        <div class="section-head">
+          <h2>Kreator serii (2–20)</h2>
+          <span class="badge-accent">{genTiles} slajdów</span>
+        </div>
+
+        <div class="gen-tiles-row">
+          {#each MULTI_TILE_PRESETS as count (count)}
+            <button
+              type="button"
+              class={['tile-count-pill', genTiles === count ? 'tile-count-pill--active' : ''].join(' ')}
+              onclick={() => (genTiles = count)}
+            >
+              {count}
+            </button>
+          {/each}
+        </div>
+
+        <div class="gen-row">
+          <select class="select-input" bind:value={genPattern} aria-label="Styl serii">
+            {#each CAROUSEL_PATTERNS as pat (pat.id)}
+              <option value={pat.id}>{pat.label}</option>
+            {/each}
+          </select>
+
+          <select class="select-input select-input--narrow" bind:value={genFormat} aria-label="Format serii">
+            <option value="ig-story">Story 9:16</option>
+            <option value="ig-4-5">Post 4:5</option>
+            <option value="ig-3-4">Pion 3:4</option>
+            <option value="ig-1-1">Kwadrat</option>
+          </select>
+        </div>
+
+        <button type="button" class="btn btn--primary btn--full btn--sm" onclick={applyGenerator}>
+          <Sparkles size={14} />
+          <span>Utwórz układ ({genTiles} kafelków)</span>
+        </button>
+      </section>
+
       <section class="panel-section">
         <div class="section-head">
-          <h2>Szablon kolażu</h2>
+          <h2>Gotowe szablony</h2>
           <span class="badge-soft">{filteredTemplates.length}</span>
         </div>
 
@@ -405,8 +622,7 @@
               type="button"
               role="tab"
               aria-selected={category === cat.id}
-              class="tab-pill"
-              class:tab-pill--active={category === cat.id}
+              class={['tab-pill', category === cat.id ? 'tab-pill--active' : ''].join(' ')}
               onclick={() => (category = cat.id)}
             >
               {cat.label}
@@ -416,19 +632,17 @@
 
         <div class="template-grid">
           {#each filteredTemplates as tpl (tpl.id)}
-            {@const isActive = tpl.id === activeTemplate.id}
             <button
               type="button"
-              class="template-card"
-              class:template-card--active={isActive}
+              class={['template-card', tpl.id === activeTemplate.id ? 'template-card--active' : ''].join(' ')}
               onclick={() => handleSelectTemplate(tpl)}
               title={tpl.description}
             >
-              <TemplateThumb template={tpl} active={isActive} />
+              <TemplateThumb template={tpl} active={tpl.id === activeTemplate.id} />
               <div class="template-card__meta">
                 <span class="template-card__name">{tpl.name}</span>
                 <span class="template-card__info">
-                  {tpl.slots.length} {tpl.slots.length === 1 ? 'zdjęcie' : tpl.slots.length < 5 ? 'zdjęcia' : 'zdjęć'}{tpl.tilesX > 1 ? ` · ${tpl.tilesX} slajdy` : ''}
+                  {tpl.slots.length} {tpl.slots.length === 1 ? 'zdjęcie' : tpl.slots.length < 5 ? 'zdjęcia' : 'zdjęć'}{tpl.tilesX > 1 ? ` · ${tpl.tilesX} sl.` : ''}
                 </span>
               </div>
             </button>
@@ -460,8 +674,7 @@
         {#if photoOrder.length > 0}
           <div class="photo-tray">
             {#each photoOrder as id (id)}
-              {@const asset = photos[id]}
-              {#if asset}
+              {#if photos[id]}
                 <div class="photo-tray__item">
                   <button
                     type="button"
@@ -469,13 +682,13 @@
                     onclick={() => handlePlacePhotoFromTray(id)}
                     title="Kliknij, aby wstawić do wybranego lub pustego pola"
                   >
-                    <img src={asset.url} alt={asset.name} />
+                    <img src={photos[id].url} alt={photos[id].name} />
                   </button>
                   <button
                     type="button"
                     class="photo-tray__remove"
                     onclick={() => handleRemoveUploadedPhoto(id)}
-                    aria-label="Usuń {asset.name}"
+                    aria-label="Usuń {photos[id].name}"
                   >
                     <X size={11} />
                   </button>
@@ -526,8 +739,7 @@
             </button>
             <button
               type="button"
-              class="icon-btn"
-              class:icon-btn--active={selectedTransform.flipH}
+              class={['icon-btn', selectedTransform.flipH ? 'icon-btn--active' : ''].join(' ')}
               onclick={() =>
                 handleUpdateTransform(selectedSlotId!, {
                   flipH: !selectedTransform!.flipH,
@@ -538,8 +750,7 @@
             </button>
             <button
               type="button"
-              class="icon-btn"
-              class:icon-btn--active={swapSourceSlotId === selectedSlotId}
+              class={['icon-btn', swapSourceSlotId === selectedSlotId ? 'icon-btn--active' : ''].join(' ')}
               onclick={() =>
                 (swapSourceSlotId = swapSourceSlotId === selectedSlotId ? null : selectedSlotId)}
               title="Zamień miejscem z innym zdjęciem"
@@ -578,24 +789,66 @@
               <Trash2 size={15} />
             </button>
           </div>
+        {:else if selectedText}
+          <div class="slot-controls">
+            <span class="toolbar-text-badge">
+              <Type size={14} />
+              Napis
+            </span>
+            <input
+              type="text"
+              class="toolbar-text-input"
+              value={selectedText.text}
+              oninput={(e) =>
+                handleUpdateText(selectedText!.id, {
+                  text: (e.currentTarget as HTMLInputElement).value,
+                })}
+              placeholder="Wpisz tekst..."
+            />
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => {
+                rightTab = 'text'
+                mobileDrawer = 'options'
+              }}
+              title="Czcionka, kolor i rozmiar"
+            >
+              <SlidersHorizontal size={15} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn icon-btn--danger"
+              onclick={() => handleDeleteText(selectedText!.id)}
+              title="Usuń napis"
+            >
+              <Trash2 size={15} />
+            </button>
+          </div>
         {:else}
           <div class="toolbar-hint">
             <span>
               {#if swapSourceSlotId}
                 Kliknij inne pole, aby zamienić zdjęcia miejscami.
               {:else}
-                Wypełniono {filledCount} z {activeTemplate.slots.length} pól · kliknij pole lub przeciągnij zdjęcia, aby zacząć.
+                {filledCount}/{activeTemplate.slots.length} pól · kliknij pole lub przeciągnij zdjęcia
               {/if}
             </span>
-            {#if filledCount > 0}
-              <button
-                type="button"
-                class="link-btn link-btn--muted"
-                onclick={handleClearAllSlots}
-              >
-                Wyczyść układ
+            <div class="toolbar-hint__actions">
+              <button type="button" class="link-btn" onclick={handleAddText}>
+                <Type size={13} />
+                Dodaj napis
               </button>
-            {/if}
+              {#if filledCount > 0}
+                <button
+                  type="button"
+                  class="link-btn link-btn--muted"
+                  onclick={handleClearAllSlots}
+                >
+                  Wyczyść
+                </button>
+              {/if}
+            </div>
           </div>
         {/if}
       </div>
@@ -606,12 +859,18 @@
         {style}
         {photos}
         {slotTransforms}
+        {texts}
         {selectedSlotId}
+        {selectedTextId}
         {swapSourceSlotId}
+        {focusTileRequest}
         onSelectSlot={handleSelectSlot}
+        onSelectText={handleSelectText}
+        onDeselectAll={handleDeselectAll}
         onRequestUploadForSlot={(slotId) => openFilePicker(slotId)}
         onDropFiles={handleFilesSelected}
         onUpdateTransform={handleUpdateTransform}
+        onUpdateText={handleUpdateText}
       />
 
       <CarouselPreview
@@ -620,220 +879,441 @@
         {style}
         {photos}
         {slotTransforms}
+        {texts}
         onDownloadTile={handleExportTile}
+        onJumpToTile={handleJumpToTile}
       />
     </main>
 
-    <!-- PRAWY PANEL: FORMAT, STYL, EKSPORT -->
-    <aside class="sidebar sidebar--right">
-      <section class="panel-section">
-        <div class="section-head">
-          <h2>Rozmiar na Instagrama</h2>
-        </div>
+    <!-- PRAWY PANEL: ZAKŁADKI STYL / NAPISY / EKSPORT -->
+    <aside
+      class={['sidebar sidebar--right', mobileDrawer === 'options' ? 'sidebar--drawer-open' : ''].join(' ')}
+    >
+      <div class="drawer-header">
+        <span>Opcje i napisy</span>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => (mobileDrawer = 'none')}
+          aria-label="Zamknij"
+        >
+          <X size={16} />
+        </button>
+      </div>
 
-        <div class="format-list">
-          {#each FORMAT_LIST as fmt (fmt.id)}
-            <button
-              type="button"
-              class="format-item"
-              class:format-item--active={fmt.id === formatId}
-              onclick={() => (formatId = fmt.id)}
-            >
-              <div class="format-item__top">
-                <span class="format-item__label">{fmt.label}</span>
-                <span class="format-item__dim">{fmt.width}×{fmt.height}</span>
-              </div>
-              <span class="format-item__note">{fmt.note}</span>
-            </button>
-          {/each}
-        </div>
-      </section>
+      <div class="right-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={rightTab === 'style'}
+          class={rightTab === 'style' ? 'active' : ''}
+          onclick={() => (rightTab = 'style')}
+        >
+          <SlidersHorizontal size={14} />
+          <span>Styl</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={rightTab === 'text'}
+          class={rightTab === 'text' ? 'active' : ''}
+          onclick={() => (rightTab = 'text')}
+        >
+          <Type size={14} />
+          <span>Napisy{texts.length > 0 ? ` (${texts.length})` : ''}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={rightTab === 'export'}
+          class={rightTab === 'export' ? 'active' : ''}
+          onclick={() => (rightTab = 'export')}
+        >
+          <Download size={14} />
+          <span>Eksport</span>
+        </button>
+      </div>
 
-      <section class="panel-section">
-        <div class="section-head">
-          <h2>Wygląd kolażu</h2>
-        </div>
+      {#if rightTab === 'style'}
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Rozmiar na Instagrama</h2>
+          </div>
 
-        <div class="field-group">
-          <span class="field-label">Kolor tła</span>
-          <div class="swatches">
-            {#each BG_SWATCHES as s (s.color)}
+          <div class="format-list">
+            {#each FORMAT_LIST as fmt (fmt.id)}
               <button
                 type="button"
-                title={s.label}
-                aria-label={s.label}
-                class="swatch"
-                class:swatch--active={style.background.toLowerCase() === s.color.toLowerCase()}
-                style="background-color: {s.color};"
-                onclick={() => (style = { ...style, background: s.color })}
-              ></button>
+                class={['format-item', fmt.id === formatId ? 'format-item--active' : ''].join(' ')}
+                onclick={() => (formatId = fmt.id)}
+              >
+                <div class="format-item__top">
+                  <span class="format-item__label">{fmt.label}</span>
+                  <span class="format-item__dim">{fmt.width}×{fmt.height}</span>
+                </div>
+                <span class="format-item__note">{fmt.note}</span>
+              </button>
             {/each}
-            <label class="swatch swatch--picker" title="Własny kolor">
-              <input
-                type="color"
-                value={style.background}
-                oninput={(e) =>
-                  (style = { ...style, background: (e.currentTarget as HTMLInputElement).value })}
-              />
-            </label>
           </div>
-        </div>
+        </section>
 
-        <div class="field-group">
-          <div class="field-label-row">
-            <label for="slider-margin" class="field-label">Margines zewnętrzny</label>
-            <span class="field-value">{style.margin} px</span>
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Wygląd kolażu</h2>
           </div>
-          <input
-            id="slider-margin"
-            type="range"
-            min={0}
-            max={80}
-            step={2}
-            bind:value={style.margin}
-          />
-        </div>
 
-        <div class="field-group">
-          <div class="field-label-row">
-            <label for="slider-gap" class="field-label">Odstęp między zdjęciami</label>
-            <span class="field-value">{style.gap} px</span>
+          <div class="field-group">
+            <span class="field-label">Kolor tła</span>
+            <div class="swatches">
+              {#each BG_SWATCHES as s (s.color)}
+                <button
+                  type="button"
+                  title={s.label}
+                  aria-label={s.label}
+                  class={['swatch', style.background.toLowerCase() === s.color.toLowerCase() ? 'swatch--active' : ''].join(' ')}
+                  style="background-color: {s.color};"
+                  onclick={() => (style = { ...style, background: s.color })}
+                ></button>
+              {/each}
+              <label class="swatch swatch--picker" title="Własny kolor">
+                <input
+                  type="color"
+                  value={style.background}
+                  oninput={(e) =>
+                    (style = { ...style, background: (e.currentTarget as HTMLInputElement).value })}
+                />
+              </label>
+            </div>
           </div>
-          <input
-            id="slider-gap"
-            type="range"
-            min={0}
-            max={60}
-            step={2}
-            bind:value={style.gap}
-          />
-        </div>
 
-        <div class="field-group">
-          <div class="field-label-row">
-            <label for="slider-radius" class="field-label">Zaokrąglenie rogów</label>
-            <span class="field-value">{style.radius} px</span>
-          </div>
-          <input
-            id="slider-radius"
-            type="range"
-            min={0}
-            max={64}
-            step={2}
-            bind:value={style.radius}
-          />
-        </div>
-
-        {#if activeTemplate.tilesX > 1}
-          <label class="toggle-row">
-            <input type="checkbox" bind:checked={style.showSeams} />
-            <span>Pokaż linie podziału kafelków</span>
-          </label>
-        {/if}
-      </section>
-
-      <section class="panel-section">
-        <div class="section-head">
-          <h2>Eksport pliku</h2>
-        </div>
-
-        <div class="field-group">
-          <span class="field-label">Format pliku</span>
-          <div class="segmented">
-            <button
-              type="button"
-              class:active={style.outputFormat === 'png'}
-              onclick={() => (style = { ...style, outputFormat: 'png' })}
-            >
-              PNG (bezstratny)
-            </button>
-            <button
-              type="button"
-              class:active={style.outputFormat === 'jpeg'}
-              onclick={() => (style = { ...style, outputFormat: 'jpeg' })}
-            >
-              JPG (mniejszy)
-            </button>
-          </div>
-        </div>
-
-        {#if style.outputFormat === 'jpeg'}
           <div class="field-group">
             <div class="field-label-row">
-              <label for="slider-quality" class="field-label">Jakość JPG</label>
-              <span class="field-value">{Math.round(style.jpegQuality * 100)}%</span>
+              <label for="slider-margin" class="field-label">Margines zewnętrzny</label>
+              <span class="field-value">{style.margin} px</span>
             </div>
-            <input
-              id="slider-quality"
-              type="range"
-              min={0.7}
-              max={1}
-              step={0.02}
-              bind:value={style.jpegQuality}
-            />
+            <input id="slider-margin" type="range" min={0} max={80} step={2} bind:value={style.margin} />
           </div>
-        {/if}
 
-        <div class="field-group">
-          <span class="field-label">Rozdzielczość</span>
-          <div class="segmented">
-            <button
-              type="button"
-              class:active={style.exportScale === 1}
-              onclick={() => (style = { ...style, exportScale: 1 })}
-            >
-              1× (1080 px IG)
-            </button>
-            <button
-              type="button"
-              class:active={style.exportScale === 2}
-              onclick={() => (style = { ...style, exportScale: 2 })}
-            >
-              2× (2160 px HD)
-            </button>
+          <div class="field-group">
+            <div class="field-label-row">
+              <label for="slider-gap" class="field-label">Odstęp między zdjęciami</label>
+              <span class="field-value">{style.gap} px</span>
+            </div>
+            <input id="slider-gap" type="range" min={0} max={60} step={2} bind:value={style.gap} />
           </div>
-        </div>
 
-        <div class="export-buttons">
+          <div class="field-group">
+            <div class="field-label-row">
+              <label for="slider-radius" class="field-label">Zaokrąglenie rogów</label>
+              <span class="field-value">{style.radius} px</span>
+            </div>
+            <input id="slider-radius" type="range" min={0} max={64} step={2} bind:value={style.radius} />
+          </div>
+
           {#if activeTemplate.tilesX > 1}
-            <button
-              type="button"
-              class="btn btn--primary btn--full"
-              onclick={handleExportZip}
-              disabled={isExporting}
-            >
-              <FolderArchive size={16} />
-              <span>Pobierz {activeTemplate.tilesX} kafelków (ZIP)</span>
-            </button>
-            <button
-              type="button"
-              class="btn btn--secondary btn--full"
-              onclick={handleExportFull}
-              disabled={isExporting}
-            >
-              <Download size={16} />
-              <span>Pobierz całość ({finalWidth}×{finalHeight})</span>
-            </button>
-          {:else}
-            <button
-              type="button"
-              class="btn btn--primary btn--full"
-              onclick={handleExportFull}
-              disabled={isExporting}
-            >
-              <Download size={16} />
-              <span>Pobierz gotowy kolaż</span>
-            </button>
+            <label class="toggle-row">
+              <input type="checkbox" bind:checked={style.showSeams} />
+              <span>Pokaż linie podziału kafelków</span>
+            </label>
           {/if}
-        </div>
+        </section>
+      {:else if rightTab === 'text'}
+        <section class="panel-section">
+          <button type="button" class="btn btn--primary btn--full btn--sm" onclick={handleAddText}>
+            <Plus size={15} />
+            <span>Dodaj nowy napis</span>
+          </button>
 
-        <div class="privacy-note">
-          <ShieldCheck size={15} />
-          <span>
-            Wszystko dzieje się w przeglądarce — Twoje zdjęcia nie są wysyłane na żaden serwer.
-          </span>
-        </div>
-      </section>
+          {#if texts.length > 0}
+            <div class="text-list">
+              {#each texts as item (item.id)}
+                <div class={['text-list-item', selectedTextId === item.id ? 'text-list-item--active' : ''].join(' ')}>
+                  <button
+                    type="button"
+                    class="text-list-item__select"
+                    onclick={() => (selectedTextId = item.id)}
+                    style="font-family: {item.fontFamily};"
+                  >
+                    {item.text || '(pusty napis)'}
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn icon-btn--xs icon-btn--danger"
+                    onclick={() => handleDeleteText(item.id)}
+                    aria-label="Usuń napis"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="empty-hint">
+              Kliknij „Dodaj nowy napis” lub wybierz gotowy szablon z zakładki <strong>Z napisem</strong>.
+            </p>
+          {/if}
+        </section>
+
+        {#if selectedText}
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>Edytuj napis</h2>
+            </div>
+
+            <div class="field-group">
+              <label for="text-content-area" class="field-label">Treść</label>
+              <textarea
+                id="text-content-area"
+                rows={2}
+                class="textarea-input"
+                value={selectedText.text}
+                oninput={(e) =>
+                  handleUpdateText(selectedText!.id, {
+                    text: (e.currentTarget as HTMLTextAreaElement).value,
+                  })}
+              ></textarea>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Czcionka</span>
+              <div class="font-grid">
+                {#each FONT_OPTIONS as font (font.id)}
+                  <button
+                    type="button"
+                    class={['font-card', selectedText.fontFamily === font.family ? 'font-card--active' : ''].join(' ')}
+                    onclick={() => handleUpdateText(selectedText!.id, { fontFamily: font.family })}
+                  >
+                    <span class="font-card__sample" style="font-family: {font.family};">
+                      {font.sample}
+                    </span>
+                    <span class="font-card__name">{font.label}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="slider-font-size" class="field-label">Rozmiar</label>
+                <span class="field-value">{selectedText.fontSize} px</span>
+              </div>
+              <input
+                id="slider-font-size"
+                type="range"
+                min={24}
+                max={200}
+                step={2}
+                value={selectedText.fontSize}
+                oninput={(e) =>
+                  handleUpdateText(selectedText!.id, {
+                    fontSize: Number((e.currentTarget as HTMLInputElement).value),
+                  })}
+              />
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="slider-text-rot" class="field-label">Obrót</label>
+                <span class="field-value">{selectedText.rotation}°</span>
+              </div>
+              <input
+                id="slider-text-rot"
+                type="range"
+                min={-30}
+                max={30}
+                step={0.5}
+                value={selectedText.rotation}
+                oninput={(e) =>
+                  handleUpdateText(selectedText!.id, {
+                    rotation: Number((e.currentTarget as HTMLInputElement).value),
+                  })}
+              />
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Kolor napisu</span>
+              <div class="swatches">
+                {#each TEXT_COLOR_SWATCHES as col (col)}
+                  <button
+                    type="button"
+                    class={['swatch', selectedText.color.toLowerCase() === col.toLowerCase() ? 'swatch--active' : ''].join(' ')}
+                    style="background-color: {col};"
+                    aria-label="Kolor {col}"
+                    onclick={() => handleUpdateText(selectedText!.id, { color: col })}
+                  ></button>
+                {/each}
+                <label class="swatch swatch--picker" title="Własny kolor">
+                  <input
+                    type="color"
+                    value={selectedText.color}
+                    oninput={(e) =>
+                      handleUpdateText(selectedText!.id, {
+                        color: (e.currentTarget as HTMLInputElement).value,
+                      })}
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Wyrównanie</span>
+              <div class="segmented segmented--3">
+                <button
+                  type="button"
+                  class={selectedText.align === 'left' ? 'active' : ''}
+                  onclick={() => handleUpdateText(selectedText!.id, { align: 'left' })}
+                  aria-label="Do lewej"
+                >
+                  <AlignLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  class={selectedText.align === 'center' ? 'active' : ''}
+                  onclick={() => handleUpdateText(selectedText!.id, { align: 'center' })}
+                  aria-label="Wyśrodkuj"
+                >
+                  <AlignCenter size={14} />
+                </button>
+                <button
+                  type="button"
+                  class={selectedText.align === 'right' ? 'active' : ''}
+                  onclick={() => handleUpdateText(selectedText!.id, { align: 'right' })}
+                  aria-label="Do prawej"
+                >
+                  <AlignRight size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Tło pod napisem</span>
+              <div class="segmented segmented--4">
+                {#each TEXT_BG_PRESETS as preset (preset.label)}
+                  <button
+                    type="button"
+                    class={(selectedText.bgColor ?? '') === preset.value ? 'active' : ''}
+                    onclick={() =>
+                      handleUpdateText(selectedText!.id, {
+                        bgColor: preset.value || undefined,
+                      })}
+                  >
+                    {preset.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </section>
+        {/if}
+      {:else}
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Eksport pliku</h2>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Format pliku</span>
+            <div class="segmented">
+              <button
+                type="button"
+                class={style.outputFormat === 'png' ? 'active' : ''}
+                onclick={() => (style = { ...style, outputFormat: 'png' })}
+              >
+                PNG (bezstratny)
+              </button>
+              <button
+                type="button"
+                class={style.outputFormat === 'jpeg' ? 'active' : ''}
+                onclick={() => (style = { ...style, outputFormat: 'jpeg' })}
+              >
+                JPG (mniejszy)
+              </button>
+            </div>
+          </div>
+
+          {#if style.outputFormat === 'jpeg'}
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="slider-quality" class="field-label">Jakość JPG</label>
+                <span class="field-value">{Math.round(style.jpegQuality * 100)}%</span>
+              </div>
+              <input
+                id="slider-quality"
+                type="range"
+                min={0.7}
+                max={1}
+                step={0.02}
+                bind:value={style.jpegQuality}
+              />
+            </div>
+          {/if}
+
+          <div class="field-group">
+            <span class="field-label">Rozdzielczość</span>
+            <div class="segmented">
+              <button
+                type="button"
+                class={style.exportScale === 1 ? 'active' : ''}
+                onclick={() => (style = { ...style, exportScale: 1 })}
+              >
+                1× (1080 px IG)
+              </button>
+              <button
+                type="button"
+                class={style.exportScale === 2 ? 'active' : ''}
+                onclick={() => (style = { ...style, exportScale: 2 })}
+              >
+                2× (2160 px HD)
+              </button>
+            </div>
+          </div>
+
+          <div class="export-buttons">
+            {#if activeTemplate.tilesX > 1}
+              <button
+                type="button"
+                class="btn btn--primary btn--full"
+                onclick={handleExportZip}
+                disabled={isExporting}
+              >
+                <FolderArchive size={16} />
+                <span>
+                  {#if isExporting}
+                    Pakowanie {exportProgress ?? '…'}
+                  {:else}
+                    Pobierz {activeTemplate.tilesX} kafelków (ZIP)
+                  {/if}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="btn btn--secondary btn--full"
+                onclick={handleExportFull}
+                disabled={isExporting}
+              >
+                <Download size={16} />
+                <span>Pobierz całość</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn btn--primary btn--full"
+                onclick={handleExportFull}
+                disabled={isExporting}
+              >
+                <Download size={16} />
+                <span>Pobierz gotowy kolaż</span>
+              </button>
+            {/if}
+          </div>
+
+          <div class="privacy-note">
+            <ShieldCheck size={15} />
+            <span>
+              Każdy kafelek renderuje się osobno w przeglądarce — nawet seria 20 slajdów działa szybko i bez wysyłania zdjęć na serwer.
+            </span>
+          </div>
+        </section>
+      {/if}
     </aside>
   </div>
 

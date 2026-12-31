@@ -7,11 +7,11 @@ import type {
   FormatSpec,
   PhotoAsset,
   SlotTransform,
+  TextItem,
 } from '../types'
 
 /**
  * Oblicza dokładny prostokąt slotu w pikselach na docelowym płótnie.
- * Ta sama funkcja jest używana zarówno do podglądu, jak i eksportu PNG/JPG.
  */
 export function getSlotRect(
   slot: CollageSlot,
@@ -39,9 +39,6 @@ export function getSlotRect(
   return { x, y, w, h }
 }
 
-/**
- * Rysuje zaokrąglony prostokąt jako ścieżkę na kontekście 2D.
- */
 function traceRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -68,17 +65,6 @@ function traceRoundedRect(
   ctx.closePath()
 }
 
-export interface DrawPhotoOptions {
-  img: HTMLImageElement
-  slotW: number
-  slotH: number
-  transform: SlotTransform
-}
-
-/**
- * Wylicza parametry rysowania zdjęcia z zachowaniem proporcji (object-fit: cover),
- * zoomu, przesunięcia (panX/panY), obrotu oraz odbicia lustrzanego.
- */
 export function computeCoverDrawMetrics(
   imgW: number,
   imgH: number,
@@ -113,42 +99,132 @@ export function computeCoverDrawMetrics(
   }
 }
 
-export function renderCollageToCanvas(
+async function ensureFontsReady() {
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready
+    } catch {
+      // ignore font loading failures
+    }
+  }
+}
+
+function drawTexts(
+  ctx: CanvasRenderingContext2D,
+  texts: TextItem[],
+  canvasW: number,
+  canvasH: number,
+  scale: number,
+  viewOffsetX: number,
+  viewW: number,
+) {
+  for (const item of texts) {
+    const content = item.text.trim()
+    if (!content) continue
+
+    const pxX = item.x * canvasW
+    const pxY = item.y * canvasH
+    const fontSize = item.fontSize * scale
+    const approxMargin = Math.max(fontSize * 6, content.length * fontSize * 0.8)
+
+    // Pomiń napisy daleko poza bieżącym kafelkiem
+    if (pxX + approxMargin < viewOffsetX || pxX - approxMargin > viewOffsetX + viewW) {
+      continue
+    }
+
+    ctx.save()
+    ctx.translate(pxX, pxY)
+    if (item.rotation) ctx.rotate((item.rotation * Math.PI) / 180)
+    ctx.font = `500 ${fontSize}px ${item.fontFamily}`
+    ctx.textAlign = item.align
+    ctx.textBaseline = 'middle'
+
+    const lines = item.text.split('\n')
+    const lineHeight = fontSize * 1.18
+    const totalH = lines.length * lineHeight
+
+    if (item.bgColor) {
+      const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 20)
+      const padX = fontSize * 0.38
+      const padY = fontSize * 0.22
+      let boxX = -maxLineW / 2 - padX
+      if (item.align === 'left') boxX = -padX
+      if (item.align === 'right') boxX = -maxLineW - padX
+
+      ctx.fillStyle = item.bgColor
+      traceRoundedRect(
+        ctx,
+        boxX,
+        -totalH / 2 - padY,
+        maxLineW + padX * 2,
+        totalH + padY * 2,
+        Math.min(20 * scale, fontSize * 0.35),
+      )
+      ctx.fill()
+    }
+
+    ctx.fillStyle = item.color
+    lines.forEach((line, idx) => {
+      const y = -totalH / 2 + lineHeight * (idx + 0.5)
+      ctx.fillText(line, 0, y)
+    })
+
+    ctx.restore()
+  }
+}
+
+/**
+ * Renderuje pojedynczy region [viewOffsetX, viewOffsetX + viewW] bez alokowania gigantycznego płótna!
+ * Dzięki temu nawet karuzela z 20 kafelków (21 600 px) działa błyskawicznie i bez limitów pamięci.
+ */
+export function renderCollageRegionToCanvas(
   template: CollageTemplate,
   format: FormatSpec,
   style: CanvasStyle,
   slotTransforms: Record<string, SlotTransform>,
   photos: Record<string, PhotoAsset>,
+  texts: TextItem[],
+  viewOffsetX: number,
+  viewW: number,
+  outW: number = viewW,
+  outH: number = format.height * style.exportScale,
 ): HTMLCanvasElement {
   const scale = style.exportScale
-  const tileW = format.width * scale
-  const tileH = format.height * scale
-  const canvasW = tileW * template.tilesX
-  const canvasH = tileH
+  const canvasW = format.width * scale * template.tilesX
+  const canvasH = format.height * scale
 
   const marginPx = style.margin * scale
   const gapPx = style.gap * scale
   const radiusPx = style.radius * scale
 
-  const canvas = document.createElement('canvas')
-  canvas.width = canvasW
-  canvas.height = canvasH
-  const ctx = canvas.getContext('2d')
+  const outCanvas = document.createElement('canvas')
+  outCanvas.width = outW
+  outCanvas.height = outH
+  const ctx = outCanvas.getContext('2d')
   if (!ctx) {
     throw new Error('Nie udało się utworzyć kontekstu 2D do eksportu.')
   }
 
-  // Tło całego kolażu
-  ctx.fillStyle = style.background
-  ctx.fillRect(0, 0, canvasW, canvasH)
+  const ratioX = outW / viewW
+  const ratioY = outH / canvasH
 
-  // Sortowanie wg zIndex
-  const sortedSlots = [...template.slots].sort(
-    (a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0),
-  )
+  ctx.fillStyle = style.background
+  ctx.fillRect(0, 0, outW, outH)
+
+  ctx.save()
+  ctx.scale(ratioX, ratioY)
+  ctx.translate(-viewOffsetX, 0)
+
+  const sortedSlots = [...template.slots].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0))
 
   for (const slot of sortedSlots) {
     const rect = getSlotRect(slot, canvasW, canvasH, marginPx, gapPx)
+    // Uwzględnij lekki zapas na obrót i cień polaroida podczas testu widoczności
+    const cullPad = Math.max(rect.w, rect.h) * 0.25 + 40 * scale
+    if (rect.x + rect.w + cullPad < viewOffsetX || rect.x - cullPad > viewOffsetX + viewW) {
+      continue
+    }
+
     const cx = rect.x + rect.w / 2
     const cy = rect.y + rect.h / 2
     const rotRad = ((slot.rotation ?? 0) * Math.PI) / 180
@@ -167,14 +243,20 @@ export function renderCollageToCanvas(
       const pad = Math.round(Math.min(rect.w, rect.h) * 0.045)
       const bottomPad = Math.round(pad * 3.1)
 
-      // Subtelny cień odbitki polaroida
       ctx.save()
       ctx.shadowColor = 'rgba(28, 22, 18, 0.16)'
       ctx.shadowBlur = Math.round(28 * scale)
       ctx.shadowOffsetX = 0
       ctx.shadowOffsetY = Math.round(10 * scale)
       ctx.fillStyle = '#FFFFFF'
-      traceRoundedRect(ctx, -rect.w / 2, -rect.h / 2, rect.w, rect.h, Math.min(8 * scale, rect.w * 0.02))
+      traceRoundedRect(
+        ctx,
+        -rect.w / 2,
+        -rect.h / 2,
+        rect.w,
+        rect.h,
+        Math.min(8 * scale, rect.w * 0.02),
+      )
       ctx.fill()
       ctx.restore()
 
@@ -203,7 +285,6 @@ export function renderCollageToCanvas(
       ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(photo.image, -drawW / 2, -drawH / 2, drawW, drawH)
     } else {
-      // Neutralny placeholder, jeśli użytkownik zostawił puste pole
       ctx.fillStyle = '#EAE4DB'
       ctx.fillRect(photoX, photoY, photoW, photoH)
     }
@@ -212,7 +293,40 @@ export function renderCollageToCanvas(
     ctx.restore()
   }
 
-  return canvas
+  // Rysowanie napisów na wierzchu
+  if (texts.length > 0) {
+    drawTexts(ctx, texts, canvasW, canvasH, scale, viewOffsetX, viewW)
+  }
+
+  ctx.restore()
+  return outCanvas
+}
+
+export function renderTileThumbnailDataUrl(
+  template: CollageTemplate,
+  format: FormatSpec,
+  style: CanvasStyle,
+  slotTransforms: Record<string, SlotTransform>,
+  photos: Record<string, PhotoAsset>,
+  texts: TextItem[],
+  tileIndex: number,
+  thumbW = 180,
+): string {
+  const thumbH = Math.round((format.height / format.width) * thumbW)
+  const previewStyle: CanvasStyle = { ...style, exportScale: 1 }
+  const canvas = renderCollageRegionToCanvas(
+    template,
+    format,
+    previewStyle,
+    slotTransforms,
+    photos,
+    texts,
+    tileIndex * format.width,
+    format.width,
+    thumbW,
+    thumbH,
+  )
+  return canvas.toDataURL('image/jpeg', 0.82)
 }
 
 function canvasToBlob(
@@ -242,7 +356,7 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  setTimeout(() => URL.revokeObjectURL(url), 3000)
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
 }
 
 function sanitizeFilename(name: string): string {
@@ -261,11 +375,38 @@ export async function exportFullCollage(
   style: CanvasStyle,
   slotTransforms: Record<string, SlotTransform>,
   photos: Record<string, PhotoAsset>,
+  texts: TextItem[],
 ) {
-  const master = renderCollageToCanvas(template, format, style, slotTransforms, photos)
+  await ensureFontsReady()
+  const scale = style.exportScale
+  const fullW = format.width * template.tilesX * scale
+  const fullH = format.height * scale
+
+  // Ochrona przed limitem szerokości canvas w przeglądarkach (np. Safari 16 384 px)
+  const MAX_CANVAS_SIDE = 16000
+  let outW = fullW
+  let outH = fullH
+  if (outW > MAX_CANVAS_SIDE) {
+    const down = MAX_CANVAS_SIDE / outW
+    outW = MAX_CANVAS_SIDE
+    outH = Math.round(fullH * down)
+  }
+
+  const canvas = renderCollageRegionToCanvas(
+    template,
+    format,
+    style,
+    slotTransforms,
+    photos,
+    texts,
+    0,
+    fullW,
+    outW,
+    outH,
+  )
   const ext = style.outputFormat === 'png' ? 'png' : 'jpg'
   const slug = sanitizeFilename(template.name) || 'kolaz'
-  const blob = await canvasToBlob(master, style.outputFormat, style.jpegQuality)
+  const blob = await canvasToBlob(canvas, style.outputFormat, style.jpegQuality)
   triggerBlobDownload(blob, `${slug}-${format.shortLabel.replace(':', 'x')}.${ext}`)
 }
 
@@ -275,27 +416,23 @@ export async function exportSingleTile(
   style: CanvasStyle,
   slotTransforms: Record<string, SlotTransform>,
   photos: Record<string, PhotoAsset>,
+  texts: TextItem[],
   tileIndex: number,
 ) {
-  const master = renderCollageToCanvas(template, format, style, slotTransforms, photos)
+  await ensureFontsReady()
   const scale = style.exportScale
   const tileW = format.width * scale
   const tileH = format.height * scale
 
-  const tileCanvas = document.createElement('canvas')
-  tileCanvas.width = tileW
-  tileCanvas.height = tileH
-  const ctx = tileCanvas.getContext('2d')
-  if (!ctx) throw new Error('Brak kontekstu 2D.')
-
-  ctx.drawImage(
-    master,
+  const canvas = renderCollageRegionToCanvas(
+    template,
+    format,
+    style,
+    slotTransforms,
+    photos,
+    texts,
     tileIndex * tileW,
-    0,
     tileW,
-    tileH,
-    0,
-    0,
     tileW,
     tileH,
   )
@@ -303,7 +440,7 @@ export async function exportSingleTile(
   const ext = style.outputFormat === 'png' ? 'png' : 'jpg'
   const slug = sanitizeFilename(template.name) || 'karuzela'
   const num = String(tileIndex + 1).padStart(2, '0')
-  const blob = await canvasToBlob(tileCanvas, style.outputFormat, style.jpegQuality)
+  const blob = await canvasToBlob(canvas, style.outputFormat, style.jpegQuality)
   triggerBlobDownload(blob, `${slug}-kafelek-${num}.${ext}`)
 }
 
@@ -313,8 +450,10 @@ export async function exportTilesAsZip(
   style: CanvasStyle,
   slotTransforms: Record<string, SlotTransform>,
   photos: Record<string, PhotoAsset>,
+  texts: TextItem[],
+  onProgress?: (current: number, total: number) => void,
 ) {
-  const master = renderCollageToCanvas(template, format, style, slotTransforms, photos)
+  await ensureFontsReady()
   const scale = style.exportScale
   const tileW = format.width * scale
   const tileH = format.height * scale
@@ -323,18 +462,27 @@ export async function exportTilesAsZip(
 
   const zip = new JSZip()
 
-  const tileCanvas = document.createElement('canvas')
-  tileCanvas.width = tileW
-  tileCanvas.height = tileH
-  const ctx = tileCanvas.getContext('2d')
-  if (!ctx) throw new Error('Brak kontekstu 2D.')
-
   for (let i = 0; i < template.tilesX; i++) {
-    ctx.clearRect(0, 0, tileW, tileH)
-    ctx.drawImage(master, i * tileW, 0, tileW, tileH, 0, 0, tileW, tileH)
-    const blob = await canvasToBlob(tileCanvas, style.outputFormat, style.jpegQuality)
+    onProgress?.(i + 1, template.tilesX)
+    const canvas = renderCollageRegionToCanvas(
+      template,
+      format,
+      style,
+      slotTransforms,
+      photos,
+      texts,
+      i * tileW,
+      tileW,
+      tileW,
+      tileH,
+    )
+    const blob = await canvasToBlob(canvas, style.outputFormat, style.jpegQuality)
     const num = String(i + 1).padStart(2, '0')
     zip.file(`${slug}-kafelek-${num}.${ext}`, blob)
+    // Oddaj sterowanie pętli zdarzeń przy dużych paczkach (10–20 slajdów)
+    if (template.tilesX >= 8) {
+      await new Promise((r) => setTimeout(r, 0))
+    }
   }
 
   const zipBlob = await zip.generateAsync({ type: 'blob' })
