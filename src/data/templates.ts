@@ -47,6 +47,21 @@ export function buildMultiTileTemplate(
 
   const nextId = () => `dyn-${idx++}`
 
+  if (patternId === 'blank') {
+    return {
+      id: `gen-${clampedTiles}-blank-${formatId}`,
+      name: `Puste · ${clampedTiles} kafelków`,
+      category: formatId === 'ig-story' ? 'story' : 'carousel',
+      tilesX: clampedTiles,
+      defaultFormatId: formatId,
+      description: `Puste płótno na ${clampedTiles} slajdów — dodawaj i układaj kafelki w trybie Edycja.`,
+      slots: [],
+      isDynamic: true,
+      patternId,
+      defaults: { margin: 0, gap: 12, radius: 8, background: '#FAF7F2' },
+    }
+  }
+
   if (patternId === 'panorama') {
     slots.push({ id: nextId(), x: 0, y: 0, w: 1, h: 1, noGap: true })
     return {
@@ -260,6 +275,7 @@ export const CAROUSEL_PATTERNS: { id: CarouselPatternId; label: string }[] = [
   { id: 'polaroid-spaced', label: 'Polaroidy luźne' },
   { id: 'polaroid-overlap', label: 'Polaroidy nakładane' },
   { id: 'panorama', label: 'Panorama' },
+  { id: 'blank', label: 'Puste (od zera)' },
 ]
 
 /**

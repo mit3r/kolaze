@@ -4,10 +4,14 @@
     AlignCenter,
     AlignLeft,
     AlignRight,
+    ArrowDown,
     ArrowLeftRight,
+    ArrowUp,
+    Copy,
     Download,
     FlipHorizontal2,
     FolderArchive,
+    Frame,
     ImagePlus,
     Layers,
     LayoutGrid,
@@ -37,7 +41,9 @@
   import type {
     CanvasStyle,
     CarouselPatternId,
+    CollageSlot,
     CollageTemplate,
+    EditorMode,
     FormatId,
     PhotoAsset,
     SlotTransform,
@@ -101,10 +107,12 @@
     activeTemplate.texts ? activeTemplate.texts.map((t) => ({ ...t })) : [],
   )
 
+  let editorMode = $state<EditorMode>('photos')
   let selectedSlotId = $state<string | null>(null)
   let selectedTextId = $state<string | null>(null)
   let swapSourceSlotId = $state<string | null>(null)
   let focusTileRequest = $state<{ index: number; nonce: number } | null>(null)
+  let lastFocusedTileIndex = 0
 
   // Generator dynamicznych karuzel / serii Story (2–20 kafelków)
   let genTiles = $state<number>(10)
@@ -134,6 +142,7 @@
   let pendingTargetSlotId: string | null = null
   let toastTimer: number | undefined
   let textCounter = 100
+  let slotCounter = 100
 
   onDestroy(() => {
     if (toastTimer) window.clearTimeout(toastTimer)
@@ -156,6 +165,9 @@
   )
   const filledCount = $derived(
     activeTemplate.slots.filter((s) => Boolean(slotTransforms[s.id] && photos[slotTransforms[s.id].photoId])).length,
+  )
+  const selectedSlot = $derived(
+    selectedSlotId ? activeTemplate.slots.find((s) => s.id === selectedSlotId) : undefined,
   )
   const selectedTransform = $derived(selectedSlotId ? slotTransforms[selectedSlotId] : undefined)
   const selectedPhoto = $derived(selectedTransform ? photos[selectedTransform.photoId] : undefined)
@@ -203,7 +215,102 @@
   function applyGenerator() {
     const generated = buildMultiTileTemplate(genTiles, genPattern, genFormat)
     handleSelectTemplate(generated, true)
+    if (genPattern === 'blank') editorMode = 'edit'
     showToast(`Utworzono: ${generated.name}`)
+  }
+
+  function handleUpdateSlot(slotId: string, partial: Partial<CollageSlot>) {
+    activeTemplate = {
+      ...activeTemplate,
+      slots: activeTemplate.slots.map((s) => (s.id === slotId ? { ...s, ...partial } : s)),
+    }
+  }
+
+  function handleAddSlot(asPolaroid = false) {
+    const id = `custom-${Date.now()}-${slotCounter++}`
+    const tileIdx = Math.min(activeTemplate.tilesX - 1, Math.max(0, lastFocusedTileIndex))
+    const tileW = 1 / activeTemplate.tilesX
+    const w = tileW * (asPolaroid ? 0.68 : 0.64)
+    const h = asPolaroid ? 0.56 : 0.44
+    const offset = ((slotCounter % 4) - 1.5) * 0.025
+    const x = Math.max(0.01, Math.min(1 - w - 0.01, tileIdx * tileW + (tileW - w) / 2 + offset * tileW))
+    const y = Math.max(0.02, Math.min(1 - h - 0.02, (1 - h) / 2 + offset))
+    const maxZ = activeTemplate.slots.reduce((m, s) => Math.max(m, s.zIndex ?? 1), 1)
+
+    const newSlot: CollageSlot = {
+      id,
+      x,
+      y,
+      w,
+      h,
+      rotation: asPolaroid ? (slotCounter % 2 === 0 ? -2.5 : 2.5) : 0,
+      zIndex: maxZ + 1,
+      polaroid: asPolaroid,
+      noGap: asPolaroid ? true : undefined,
+    }
+
+    activeTemplate = {
+      ...activeTemplate,
+      slots: [...activeTemplate.slots, newSlot],
+    }
+    selectedSlotId = id
+    selectedTextId = null
+    editorMode = 'edit'
+    showToast(asPolaroid ? 'Dodano polaroid — przeciągnij lub obróć' : 'Dodano nowy kafelek')
+  }
+
+  function handleDuplicateSlot(slotId: string) {
+    const src = activeTemplate.slots.find((s) => s.id === slotId)
+    if (!src) return
+    const id = `custom-${Date.now()}-${slotCounter++}`
+    const tileW = 1 / activeTemplate.tilesX
+    const maxZ = activeTemplate.slots.reduce((m, s) => Math.max(m, s.zIndex ?? 1), 1)
+    const copy: CollageSlot = {
+      ...src,
+      id,
+      x: Math.min(1 - src.w, src.x + tileW * 0.06),
+      y: Math.min(1 - src.h, src.y + 0.03),
+      zIndex: maxZ + 1,
+    }
+    activeTemplate = {
+      ...activeTemplate,
+      slots: [...activeTemplate.slots, copy],
+    }
+    selectedSlotId = id
+    showToast('Zduplikowano kafelek')
+  }
+
+  function handleDeleteSlot(slotId: string) {
+    activeTemplate = {
+      ...activeTemplate,
+      slots: activeTemplate.slots.filter((s) => s.id !== slotId),
+    }
+    const nextTransforms = { ...slotTransforms }
+    delete nextTransforms[slotId]
+    slotTransforms = nextTransforms
+    if (selectedSlotId === slotId) selectedSlotId = null
+    showToast('Usunięto kafelek')
+  }
+
+  function handleMoveSlotLayer(slotId: string, dir: 'up' | 'down') {
+    const sorted = [...activeTemplate.slots].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0))
+    const idx = sorted.findIndex((s) => s.id === slotId)
+    if (idx === -1) return
+    const swapIdx = dir === 'up' ? idx + 1 : idx - 1
+    if (swapIdx < 0 || swapIdx >= sorted.length) return
+    const tmp = sorted[idx]
+    sorted[idx] = sorted[swapIdx]
+    sorted[swapIdx] = tmp
+    const reindexed = sorted.map((s, i) => ({ ...s, zIndex: i + 1 }))
+    activeTemplate = { ...activeTemplate, slots: reindexed }
+  }
+
+  function handleClearAllFrames() {
+    activeTemplate = { ...activeTemplate, slots: [] }
+    slotTransforms = {}
+    selectedSlotId = null
+    swapSourceSlotId = null
+    showToast('Wyczyszczono wszystkie kafelki (0)')
   }
 
   async function handleFilesSelected(files: File[], targetSlotId?: string) {
@@ -388,6 +495,7 @@
   }
 
   function handleJumpToTile(tileIndex: number) {
+    lastFocusedTileIndex = tileIndex
     focusTileRequest = { index: tileIndex, nonce: Date.now() }
   }
 
@@ -703,7 +811,111 @@
     <!-- ŚRODEK: EDYTOR KOLAŻU -->
     <main class="editor-area">
       <div class="editor-toolbar">
-        {#if selectedSlotId && selectedPhoto && selectedTransform}
+        {#if editorMode === 'edit'}
+          {#if selectedSlot}
+            <div class="slot-controls">
+              <button
+                type="button"
+                class={['btn-chip', selectedSlot.polaroid ? 'btn-chip--active' : ''].join(' ')}
+                onclick={() =>
+                  handleUpdateSlot(selectedSlot!.id, {
+                    polaroid: !selectedSlot!.polaroid,
+                    noGap: !selectedSlot!.polaroid ? true : undefined,
+                  })}
+                title="Zamień kafelek na polaroida i z powrotem"
+              >
+                <Frame size={14} />
+                <span>Polaroid</span>
+              </button>
+
+              <div class="toolbar-divider"></div>
+
+              <div class="control-inline control-inline--rot">
+                <RotateCw size={14} />
+                <input
+                  type="range"
+                  min={-45}
+                  max={45}
+                  step={0.5}
+                  value={selectedSlot.rotation ?? 0}
+                  oninput={(e) =>
+                    handleUpdateSlot(selectedSlot!.id, {
+                      rotation: Number((e.currentTarget as HTMLInputElement).value),
+                    })}
+                  aria-label="Obrót kafelka"
+                />
+                <button
+                  type="button"
+                  class="control-inline__reset"
+                  onclick={() => handleUpdateSlot(selectedSlot!.id, { rotation: 0 })}
+                  title="Wyprostuj (0°)"
+                >
+                  {selectedSlot.rotation ?? 0}°
+                </button>
+              </div>
+
+              <div class="toolbar-divider"></div>
+
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => handleMoveSlotLayer(selectedSlot!.id, 'down')}
+                title="Przesuń pod spód"
+              >
+                <ArrowDown size={15} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => handleMoveSlotLayer(selectedSlot!.id, 'up')}
+                title="Przesuń na wierzch"
+              >
+                <ArrowUp size={15} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => handleDuplicateSlot(selectedSlot!.id)}
+                title="Duplikuj kafelek"
+              >
+                <Copy size={15} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn icon-btn--danger"
+                onclick={() => handleDeleteSlot(selectedSlot!.id)}
+                title="Usuń ten kafelek"
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          {:else}
+            <div class="slot-controls">
+              <button type="button" class="btn-chip btn-chip--primary" onclick={() => handleAddSlot(false)}>
+                <Plus size={14} />
+                <span>Dodaj kafelek</span>
+              </button>
+              <button type="button" class="btn-chip" onclick={() => handleAddSlot(true)}>
+                <Frame size={14} />
+                <span>Dodaj polaroid</span>
+              </button>
+              {#if activeTemplate.slots.length > 0}
+                <button
+                  type="button"
+                  class="btn-chip btn-chip--danger"
+                  onclick={handleClearAllFrames}
+                  title="Usuń wszystkie kafelki i zacznij od zera"
+                >
+                  <Trash2 size={13} />
+                  <span>Wyczyść (0)</span>
+                </button>
+              {/if}
+              <span class="toolbar-edit-hint">
+                Kliknij kafelek, aby go przestawić, obrócić lub zmienić na polaroid
+              </span>
+            </div>
+          {/if}
+        {:else if selectedSlotId && selectedPhoto && selectedTransform}
           <div class="slot-controls">
             <div class="control-inline">
               <ZoomIn size={15} />
@@ -860,16 +1072,22 @@
         {photos}
         {slotTransforms}
         {texts}
+        mode={editorMode}
         {selectedSlotId}
         {selectedTextId}
         {swapSourceSlotId}
         {focusTileRequest}
+        onChangeMode={(m) => {
+          editorMode = m
+          swapSourceSlotId = null
+        }}
         onSelectSlot={handleSelectSlot}
         onSelectText={handleSelectText}
         onDeselectAll={handleDeselectAll}
         onRequestUploadForSlot={(slotId) => openFilePicker(slotId)}
         onDropFiles={handleFilesSelected}
         onUpdateTransform={handleUpdateTransform}
+        onUpdateSlot={handleUpdateSlot}
         onUpdateText={handleUpdateText}
       />
 

@@ -18,6 +18,9 @@ export type CarouselPatternId =
   | 'polaroid-overlap'
   | 'story-mix'
   | 'panorama'
+  | 'blank'
+
+export type EditorMode = 'photos' | 'edit' | 'overview'
 
 export interface CollageSlot {
   id: string

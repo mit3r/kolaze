@@ -1,8 +1,16 @@
 <script lang="ts">
-  import { ImagePlus, ArrowLeftRight, Maximize2, ZoomIn } from '@lucide/svelte'
+  import {
+    ImagePlus,
+    ArrowLeftRight,
+    Maximize2,
+    Move,
+    RotateCw,
+  } from '@lucide/svelte'
   import type {
     CanvasStyle,
+    CollageSlot,
     CollageTemplate,
+    EditorMode,
     FormatSpec,
     PhotoAsset,
     SlotTransform,
@@ -18,16 +26,19 @@
     photos: Record<string, PhotoAsset>
     slotTransforms: Record<string, SlotTransform>
     texts: TextItem[]
+    mode: EditorMode
     selectedSlotId: string | null
     selectedTextId: string | null
     swapSourceSlotId: string | null
     focusTileRequest?: { index: number; nonce: number } | null
+    onChangeMode: (mode: EditorMode) => void
     onSelectSlot: (slotId: string) => void
     onSelectText: (textId: string) => void
     onDeselectAll: () => void
     onRequestUploadForSlot: (slotId: string) => void
     onDropFiles: (files: File[], targetSlotId?: string) => void
     onUpdateTransform: (slotId: string, partial: Partial<SlotTransform>) => void
+    onUpdateSlot: (slotId: string, partial: Partial<CollageSlot>) => void
     onUpdateText: (textId: string, partial: Partial<TextItem>) => void
   }
 
@@ -38,16 +49,19 @@
     photos,
     slotTransforms,
     texts,
+    mode,
     selectedSlotId,
     selectedTextId,
     swapSourceSlotId,
     focusTileRequest = null,
+    onChangeMode,
     onSelectSlot,
     onSelectText,
     onDeselectAll,
     onRequestUploadForSlot,
     onDropFiles,
     onUpdateTransform,
+    onUpdateSlot,
     onUpdateText,
   }: Props = $props()
 
@@ -61,6 +75,21 @@
     maxOffsetY: number
   }
 
+  interface FrameDragState {
+    slotId: string
+    kind: 'move' | 'resize' | 'rotate'
+    startX: number
+    startY: number
+    origX: number
+    origY: number
+    origW: number
+    origH: number
+    origRot: number
+    centerX: number
+    centerY: number
+    startAngle: number
+  }
+
   interface TextDragState {
     textId: string
     startX: number
@@ -70,12 +99,13 @@
   }
 
   let outerEl: HTMLDivElement | undefined = $state()
+  let stageEl: HTMLDivElement | undefined = $state()
   let containerSize = $state({ width: 720, height: 540 })
   let photoDrag: PhotoDragState | null = $state(null)
+  let frameDrag: FrameDragState | null = $state(null)
   let textDrag: TextDragState | null = $state(null)
   let dragOverSlotId: string | null = $state(null)
   let isDraggingFileOverStage = $state(false)
-  let viewMode = $state<'fit' | 'comfort'>('comfort')
 
   $effect(() => {
     const el = outerEl
@@ -93,8 +123,8 @@
     return () => obs.disconnect()
   })
 
-  // Dla szerokich karuzel / serii Story (5–20 kafelków) używamy wygodnego trybu z przewijaniem poziomym
   const isWideCarousel = $derived(template.tilesX >= 4)
+  const isLayoutEdit = $derived(mode === 'edit')
 
   const refW = $derived(format.width * template.tilesX)
   const refH = $derived(format.height)
@@ -102,10 +132,9 @@
   const fitScale = $derived.by(() => {
     const heightScale = containerSize.height / refH
     const widthScale = containerSize.width / refW
-    if (isWideCarousel && viewMode === 'comfort') {
-      // Każdemu kafelkowi zapewnij czytelną szerokość (ok. 180–320 px na ekranie)
-      const minComfortTileW = Math.min(260, Math.max(165, containerSize.width * 0.42))
-      const comfortScale = Math.max(heightScale * 0.92, minComfortTileW / format.width)
+    if (mode !== 'overview' && isWideCarousel) {
+      const minComfortTileW = Math.min(260, Math.max(170, containerSize.width * 0.42))
+      const comfortScale = Math.max(heightScale * 0.9, minComfortTileW / format.width)
       return Math.min(comfortScale, heightScale, 0.48)
     }
     return Math.min(widthScale, heightScale, 1)
@@ -115,7 +144,6 @@
   const stageH = $derived(Math.round(refH * fitScale))
   const needsScroll = $derived(stageW > containerSize.width + 8)
 
-  // Płynne przewinięcie do wybranego kafelka
   $effect(() => {
     if (!focusTileRequest || !outerEl) return
     const tileDisplayW = stageW / template.tilesX
@@ -138,6 +166,7 @@
     displayW: number,
     displayH: number,
   ) {
+    if (isLayoutEdit) return
     const transform = slotTransforms[slotId]
     if (!transform || !photos[transform.photoId]) return
 
@@ -186,6 +215,107 @@
     onUpdateTransform(photoDrag.slotId, { panX: nextPanX, panY: nextPanY })
   }
 
+  // ==================== EDYCJA KAFELKÓW (PRZESUWANIE / ZMIANA ROZMIARU / OBRÓT) ====================
+  function startFrameMove(e: PointerEvent, slot: CollageSlot) {
+    if (!isLayoutEdit) return
+    e.stopPropagation()
+    onSelectSlot(slot.id)
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+
+    frameDrag = {
+      slotId: slot.id,
+      kind: 'move',
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: slot.x,
+      origY: slot.y,
+      origW: slot.w,
+      origH: slot.h,
+      origRot: slot.rotation ?? 0,
+      centerX: 0,
+      centerY: 0,
+      startAngle: 0,
+    }
+  }
+
+  function startFrameResize(e: PointerEvent, slot: CollageSlot) {
+    e.stopPropagation()
+    e.preventDefault()
+    onSelectSlot(slot.id)
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+
+    frameDrag = {
+      slotId: slot.id,
+      kind: 'resize',
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: slot.x,
+      origY: slot.y,
+      origW: slot.w,
+      origH: slot.h,
+      origRot: slot.rotation ?? 0,
+      centerX: 0,
+      centerY: 0,
+      startAngle: 0,
+    }
+  }
+
+  function startFrameRotate(e: PointerEvent, slot: CollageSlot, rect: { x: number; y: number; w: number; h: number }) {
+    e.stopPropagation()
+    e.preventDefault()
+    onSelectSlot(slot.id)
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+
+    const stageBounds = stageEl?.getBoundingClientRect()
+    const centerX = (stageBounds?.left ?? 0) + rect.x + rect.w / 2
+    const centerY = (stageBounds?.top ?? 0) + rect.y + rect.h / 2
+    const startAngle = (Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180) / Math.PI
+
+    frameDrag = {
+      slotId: slot.id,
+      kind: 'rotate',
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: slot.x,
+      origY: slot.y,
+      origW: slot.w,
+      origH: slot.h,
+      origRot: slot.rotation ?? 0,
+      centerX,
+      centerY,
+      startAngle,
+    }
+  }
+
+  function handleFramePointerMove(e: PointerEvent) {
+    if (!frameDrag || stageW <= 0 || stageH <= 0) return
+
+    const innerW = Math.max(10, stageW - style.margin * fitScale * 2)
+    const innerH = Math.max(10, stageH - style.margin * fitScale * 2)
+
+    if (frameDrag.kind === 'move') {
+      const dx = (e.clientX - frameDrag.startX) / innerW
+      const dy = (e.clientY - frameDrag.startY) / innerH
+      const nextX = Math.max(-0.02, Math.min(1.02 - frameDrag.origW, frameDrag.origX + dx))
+      const nextY = Math.max(-0.02, Math.min(1.02 - frameDrag.origH, frameDrag.origY + dy))
+      onUpdateSlot(frameDrag.slotId, { x: nextX, y: nextY })
+    } else if (frameDrag.kind === 'resize') {
+      const dw = (e.clientX - frameDrag.startX) / innerW
+      const dh = (e.clientY - frameDrag.startY) / innerH
+      const minW = Math.min(0.18, 0.25 / template.tilesX)
+      const nextW = Math.max(minW, Math.min(1 - frameDrag.origX, frameDrag.origW + dw))
+      const nextH = Math.max(0.08, Math.min(1 - frameDrag.origY, frameDrag.origH + dh))
+      onUpdateSlot(frameDrag.slotId, { w: nextW, h: nextH })
+    } else if (frameDrag.kind === 'rotate') {
+      const currentAngle =
+        (Math.atan2(e.clientY - frameDrag.centerY, e.clientX - frameDrag.centerX) * 180) / Math.PI
+      let nextRot = Math.round((frameDrag.origRot + (currentAngle - frameDrag.startAngle)) * 2) / 2
+      if (Math.abs(nextRot) < 1.5) nextRot = 0
+      nextRot = Math.max(-45, Math.min(45, nextRot))
+      onUpdateSlot(frameDrag.slotId, { rotation: nextRot })
+    }
+  }
+
   function handleTextPointerDown(e: PointerEvent, item: TextItem) {
     e.stopPropagation()
     onSelectText(item.id)
@@ -210,6 +340,7 @@
   }
 
   function handleWheel(e: WheelEvent, slotId: string) {
+    if (isLayoutEdit) return
     const transform = slotTransforms[slotId]
     if (!transform || !photos[transform.photoId]) return
     e.preventDefault()
@@ -244,28 +375,42 @@
 </script>
 
 <div class="stage-wrapper">
-  {#if isWideCarousel}
-    <div class="stage-zoom-pill">
-      <button
-        type="button"
-        class={viewMode === 'comfort' ? 'active' : ''}
-        onclick={() => (viewMode = 'comfort')}
-        title="Powiększ do wygodnej edycji"
-      >
-        <ZoomIn size={13} />
-        <span>Edycja</span>
-      </button>
-      <button
-        type="button"
-        class={viewMode === 'fit' ? 'active' : ''}
-        onclick={() => (viewMode = 'fit')}
-        title="Pokaż całą szerokość"
-      >
-        <Maximize2 size={13} />
-        <span>Całość</span>
-      </button>
-    </div>
-  {/if}
+  <!-- PRZEŁĄCZNIK 3 TRYBÓW: DODAWANIE ZDJĘĆ | EDYCJA | CAŁOŚĆ -->
+  <div class="stage-mode-pill" role="tablist" aria-label="Tryb pracy">
+    <button
+      type="button"
+      role="tab"
+      aria-selected={mode === 'photos'}
+      class={mode === 'photos' ? 'active' : ''}
+      onclick={() => onChangeMode('photos')}
+      title="Wgrywanie i kadrowanie zdjęć"
+    >
+      <ImagePlus size={13} />
+      <span>Dodawanie zdjęć</span>
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={mode === 'edit'}
+      class={mode === 'edit' ? 'active' : ''}
+      onclick={() => onChangeMode('edit')}
+      title="Przesuwanie, obrót, rozmiar i styl polaroid kafelków"
+    >
+      <Move size={13} />
+      <span>Edycja</span>
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={mode === 'overview'}
+      class={mode === 'overview' ? 'active' : ''}
+      onclick={() => onChangeMode('overview')}
+      title="Podgląd całej szerokości kolażu"
+    >
+      <Maximize2 size={13} />
+      <span>Całość</span>
+    </button>
+  </div>
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -278,9 +423,23 @@
     onclick={() => onDeselectAll()}
   >
     <div
-      class={['collage-stage', isDraggingFileOverStage ? 'collage-stage--file-over' : ''].join(' ')}
+      bind:this={stageEl}
+      class={[
+        'collage-stage',
+        isDraggingFileOverStage ? 'collage-stage--file-over' : '',
+        isLayoutEdit ? 'collage-stage--layout-edit' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
       style="width: {stageW}px; height: {stageH}px; background-color: {style.background}; flex-shrink: 0;"
     >
+      {#if sortedSlots.length === 0 && texts.length === 0}
+        <div class="stage-empty-state">
+          <p>Brak kafelków (0)</p>
+          <span>Przejdź do trybu <strong>Edycja</strong> i kliknij „Dodaj kafelek”.</span>
+        </div>
+      {/if}
+
       {#each sortedSlots as slot, idx (slot.id)}
         {@const rect = getSlotRect(slot, stageW, stageH, style.margin * fitScale, style.gap * fitScale)}
         {@const transform = slotTransforms[slot.id]}
@@ -309,6 +468,7 @@
             isSelected ? 'collage-slot--selected' : '',
             isSwapSource ? 'collage-slot--swap-source' : '',
             isDragTarget ? 'collage-slot--drag-target' : '',
+            isLayoutEdit ? 'collage-slot--layout-edit' : '',
             !photo ? 'collage-slot--empty' : 'collage-slot--filled',
           ]
             .filter(Boolean)
@@ -325,6 +485,10 @@
           "
           onclick={(e) => {
             e.stopPropagation()
+            if (isLayoutEdit) {
+              onSelectSlot(slot.id)
+              return
+            }
             if (!photo && !swapSourceSlotId) {
               onSelectSlot(slot.id)
               onRequestUploadForSlot(slot.id)
@@ -332,6 +496,10 @@
               onSelectSlot(slot.id)
             }
           }}
+          onpointerdown={isLayoutEdit ? (e) => startFrameMove(e, slot) : undefined}
+          onpointermove={isLayoutEdit ? handleFramePointerMove : undefined}
+          onpointerup={isLayoutEdit ? () => (frameDrag = null) : undefined}
+          onpointercancel={isLayoutEdit ? () => (frameDrag = null) : undefined}
           ondragover={(e) => {
             if (e.dataTransfer?.types.includes('Files')) {
               e.preventDefault()
@@ -349,12 +517,12 @@
           <div
             class="collage-slot__inner"
             style="border-radius: {radiusPx}px;"
-            onpointerdown={photo
+            onpointerdown={photo && !isLayoutEdit
               ? (e) => handlePhotoPointerDown(e, slot.id, photo.width, photo.height, photoW, photoH)
               : undefined}
-            onpointermove={photo ? handlePhotoPointerMove : undefined}
-            onpointerup={photo ? () => (photoDrag = null) : undefined}
-            onpointercancel={photo ? () => (photoDrag = null) : undefined}
+            onpointermove={photo && !isLayoutEdit ? handlePhotoPointerMove : undefined}
+            onpointerup={photo && !isLayoutEdit ? () => (photoDrag = null) : undefined}
+            onpointercancel={photo && !isLayoutEdit ? () => (photoDrag = null) : undefined}
           >
             {#if photo && transform && metrics}
               <img
@@ -372,20 +540,47 @@
               />
             {:else}
               <div class="collage-slot__placeholder">
-                <ImagePlus size={Math.max(14, Math.min(26, Math.min(photoW, photoH) * 0.24))} />
-                {#if photoW > 60 && photoH > 46}
+                <ImagePlus size={Math.max(14, Math.min(24, Math.min(photoW, photoH) * 0.24))} />
+                {#if photoW > 52 && photoH > 40}
                   <span>{idx + 1}</span>
                 {/if}
               </div>
             {/if}
 
-            {#if swapSourceSlotId && swapSourceSlotId !== slot.id}
+            {#if swapSourceSlotId && swapSourceSlotId !== slot.id && !isLayoutEdit}
               <div class="collage-slot__swap-overlay">
                 <ArrowLeftRight size={18} />
                 <span>Zamień</span>
               </div>
             {/if}
           </div>
+
+          <!-- UCHWYTY DO ZMIANY ROZMIARU I OBROTU W TRYBIE EDYCJA -->
+          {#if isLayoutEdit && isSelected}
+            <button
+              type="button"
+              class="frame-handle frame-handle--rotate"
+              title="Przeciągnij, aby obrócić kafelek"
+              aria-label="Obróć kafelek"
+              onpointerdown={(e) => startFrameRotate(e, slot, rect)}
+              onpointermove={handleFramePointerMove}
+              onpointerup={() => (frameDrag = null)}
+              onpointercancel={() => (frameDrag = null)}
+            >
+              <RotateCw size={12} />
+            </button>
+
+            <button
+              type="button"
+              class="frame-handle frame-handle--resize"
+              title="Przeciągnij, aby zmienić rozmiar kafelka"
+              aria-label="Zmień rozmiar kafelka"
+              onpointerdown={(e) => startFrameResize(e, slot)}
+              onpointermove={handleFramePointerMove}
+              onpointerup={() => (frameDrag = null)}
+              onpointercancel={() => (frameDrag = null)}
+            ></button>
+          {/if}
         </div>
       {/each}
 
