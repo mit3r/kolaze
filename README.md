@@ -1,6 +1,6 @@
 # Kolażownia
 
-Prosta aplikacja webowa do tworzenia kolaży i bezszwowych karuzel na Instagrama — **wszystko działa lokalnie w przeglądarce** (bez wysyłania zdjęć na żaden serwer).
+Prosta, lekka aplikacja webowa (**Svelte 5 + TypeScript + Vite**) do tworzenia kolaży i bezszwowych karuzel na Instagrama — **wszystko działa lokalnie w przeglądarce** (bez wysyłania zdjęć na żaden serwer).
 
 ## Funkcje
 
